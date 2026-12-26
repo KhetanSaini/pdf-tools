@@ -147,7 +147,7 @@
   <string name="tools_opt_center">Centre</string>
   <string name="tools_opt_right">Droite</string>
   <string name="tools_opt_format">Format</string>
-  <string name="tools_opt_page_of_n">Page 1 sur N</string>
+  <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">Rotation horaire de</string>
   <string name="tools_opt_mirror">Miroir</string>
   <string name="tools_opt_horizontal">Horizontal</string>

@@ -3,9 +3,14 @@ package com.sammyi57.pdftools
 import android.graphics.BitmapFactory
 import com.tom_roush.harmony.awt.geom.AffineTransform
 import com.tom_roush.pdfbox.cos.COSArray
+import com.tom_roush.pdfbox.cos.COSBase
+import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSNull
+import com.tom_roush.pdfbox.cos.COSObject
 import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDFormContentStream
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.PDResources
@@ -18,6 +23,7 @@ import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotation
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.util.Matrix
 import kotlinx.serialization.Serializable
@@ -36,7 +42,10 @@ import kotlin.math.sin
 // pdf-lib engine, so a file comes out the same whichever app made it.
 
 /** A message meant for the person using the app, shown as is. */
-class UserError(message: String) : Exception(message)
+open class UserError(message: String) : Exception(message)
+
+/** OCR had nothing to do. A workflow passes such a file through instead of stopping. */
+class AlreadySearchable(message: String) : UserError(message)
 
 fun fail(message: String): Nothing = throw UserError(message)
 
@@ -63,27 +72,86 @@ fun PDDocument.bytes(): ByteArray = ByteArrayOutputStream().use { save(it); it.t
 
 private val PDPage.rot get() = ((rotation % 360) + 360) % 360
 
-/** Copies a page into this document, keeping resources it inherited from its old page tree. */
-private fun PDDocument.adopt(p: PDPage): PDPage {
-  val n = importPage(p)
-  if (!n.cosObject.containsKey(COSName.RESOURCES)) n.resources = p.resources ?: PDResources()
-  return n
+/**
+ * Copies pages into this document, keeping resources they inherited from their old page tree. What a page says about
+ * other pages (link targets, annotations' pages, popups, form fields) is copied too, never shared: through it the pages
+ * left behind would end up in the new file, content and all. Takes every page at once, so links between them still work.
+ */
+private fun PDDocument.adopt(pages: List<PDPage>): List<PDPage> {
+  val copies = pages.map { p -> importPage(p).also { if (!it.cosObject.containsKey(COSName.RESOURCES)) it.resources = p.resources ?: PDResources() } }
+  val moved = HashMap<COSBase, COSBase>() // a page, annotation or other dictionary, and its copy here
+  pages.zip(copies).forEach { (p, n) -> if (p.cosObject !in moved) moved[p.cosObject] = n.cosObject }
+  for (n in copies) {
+    val page = n.cosObject
+    val old = page.getDictionaryObject(COSName.ANNOTS) as? COSArray
+    val annots = (0 until (old?.size() ?: 0)).mapNotNull { old?.getObject(it) as? COSDictionary }
+    page.removeItem(COSName.ANNOTS)
+    page.removeItem(COSName.B) // article threads, which run through the whole old document
+    for (a in annots) moved[a] = COSDictionary() // all known before any is filled: they point at each other
+    val fresh = COSArray()
+    for (a in annots) {
+      val copy = moved.getValue(a) as COSDictionary
+      carry(a, copy, moved)
+      copy.setItem(COSName.P, page)
+      fresh.add(copy)
+    }
+    for ((k, v) in page.entrySet().toList()) {
+      if (k == COSName.PARENT || k == COSName.CONTENTS || k == COSName.RESOURCES) continue
+      carry(v, moved)?.let { page.setItem(k, it) } ?: page.removeItem(k)
+    }
+    if (fresh.size() > 0) page.setItem(COSName.ANNOTS, fresh)
+  }
+  return copies
+}
+
+/** `b` as the new document may have it, or null when it leads to a page, or another page's annotation, not in there. */
+private fun carry(b: COSBase, moved: MutableMap<COSBase, COSBase>): COSBase? {
+  val it = (b as? COSObject)?.`object` ?: b
+  moved[it]?.let { done -> return done }
+  if (it is COSStream) return b
+  if (it is COSArray) {
+    val copy = COSArray()
+    for (i in 0 until it.size()) copy.add(carry(it.get(i) ?: COSNull.NULL, moved) ?: return null) // a target without its page is no target
+    return copy
+  }
+  if (it !is COSDictionary) return b
+  val type = it.getCOSName(COSName.TYPE)
+  if (type == COSName.PAGE || type == COSName.PAGES || type == COSName.CATALOG || it.containsKey(COSName.RECT)) return null
+  val copy = COSDictionary()
+  moved[it] = copy // before its entries, which can lead back to it
+  if (carry(it, copy, moved)) return copy
+  moved.remove(it)
+  return null
+}
+
+/** Fills `to` with what can be carried of `from`; false for an action whose target can't, which is no use without it. */
+private fun carry(from: COSDictionary, to: COSDictionary, moved: MutableMap<COSBase, COSBase>): Boolean {
+  for ((k, v) in from.entrySet()) {
+    // Up and down the form field tree lies every other field; a popup's parent is an annotation on its own page.
+    if ((k == COSName.PARENT || k == COSName.KIDS) && from.getDictionaryObject(k) !in moved) continue
+    val c = carry(v, moved)
+    if (c != null) to.setItem(k, c) else if (k == COSName.D) return false
+  }
+  return true
 }
 
 private fun pick(src: PDDocument, indices: List<Int>): ByteArray = PDDocument().use { out ->
-  for (i in indices) out.adopt(src.getPage(i))
+  out.adopt(indices.map { src.getPage(it) })
   out.bytes()
 }
+
+private val RANGE = Regex("\\d+|\\d+\\s*-\\s*\\d*|-\\s*\\d+")
 
 // "1-3, 5, 8-" -> [[0,1,2],[4],[7..n-1]]
 fun parseRanges(spec: String, n: Int): List<List<Int>> {
   val parts = spec.split(',').map { it.trim() }.filter { it.isNotEmpty() }
   if (parts.isEmpty()) fail(str(R.string.tools_err_enter_ranges))
   return parts.map { part ->
+    if (!RANGE.matches(part)) fail(str(R.string.tools_err_enter_ranges)) // "5 8" or "1-2-3": never guess at pages
     val ab = part.split('-').map { it.trim() }
-    val start = max(1, ab[0].toIntOrNull() ?: 1)
+    val start = if (ab[0].isEmpty()) 1 else ab[0].toIntOrNull() ?: Int.MAX_VALUE
     val end = min(n, if (ab.size < 2) start else ab[1].toIntOrNull() ?: n)
-    if (start > end) fail(str(R.string.tools_err_range_outside, part, n))
+    if (start < 1 || start > end) fail(str(R.string.tools_err_range_outside, part, n))
     (start - 1 until end).toList()
   }
 }
@@ -92,7 +160,7 @@ fun merge(files: List<Named>): ByteArray {
   val sources = files.map { loadPdf(it.bytes) }
   try {
     return PDDocument().use { out ->
-      for (src in sources) for (p in src.pages) out.adopt(p)
+      out.adopt(sources.flatMap { it.pages })
       out.bytes()
     }
   } finally {
@@ -105,7 +173,7 @@ fun alternate(files: List<Named>, reverse: Boolean): ByteArray {
   try {
     val stacks = sources.mapIndexed { i, src -> src.pages.toList().let { if (reverse && i > 0) it.reversed() else it } }
     return PDDocument().use { out ->
-      for (i in 0 until (stacks.maxOfOrNull { it.size } ?: 0)) for (s in stacks) s.getOrNull(i)?.let { out.adopt(it) }
+      out.adopt((0 until (stacks.maxOfOrNull { it.size } ?: 0)).flatMap { i -> stacks.mapNotNull { it.getOrNull(i) } })
       out.bytes()
     }
   } finally {
@@ -131,13 +199,30 @@ fun jpegSize(b: ByteArray): Pair<Int, Int>? {
 private val MAX_SIDE = mapOf(80 to 0, 60 to 2400, 35 to 1600)
 
 /**
+ * Whether a picture still looks the same once its JPEG is a plain RGB one: grey or RGB, its values read as they are.
+ * Inks (CMYK, spot colours), inverted pictures and ones keyed to exact pixel values would come out wrong.
+ */
+private fun plainPicture(st: COSStream): Boolean {
+  val space = st.getDictionaryObject(COSName.COLORSPACE)
+  val plain = space == COSName.DEVICERGB || space == COSName.DEVICEGRAY || space is COSArray && space.size() > 0 && when (space.getObject(0)) {
+    COSName.CALRGB, COSName.CALGRAY -> true
+    COSName.ICCBASED -> (space.getObject(1) as? COSStream)?.getInt(COSName.N).let { it == 1 || it == 3 }
+    else -> false
+  }
+  val decode = st.getDictionaryObject(COSName.DECODE) as? COSArray
+  return plain && (decode == null || decode.toFloatArray().withIndex().all { (i, v) -> v == (i % 2).toFloat() }) &&
+    st.getDictionaryObject(COSName.MASK) !is COSArray && (st.getDictionaryObject(COSName.SMASK) as? COSDictionary)?.containsKey(COSName.MATTE) != true
+}
+
+/**
  * Re-encodes embedded JPEG photos and scans (where the bulk of a PDF's size lives), shrinking oversized ones, and
  * drops XMP metadata. Never returns a bigger file than it was given.
  */
 fun compress(bytes: ByteArray, quality: Int, maxSide: Int = MAX_SIDE[quality] ?: 0): ByteArray = loadPdf(bytes).use { doc ->
+  val masks = doc.document.objects.mapNotNull { (it.getObject() as? COSStream)?.getDictionaryObject(COSName.SMASK) }.toSet() // must stay grey
   for (obj in doc.document.objects) {
     val st = obj.getObject() as? COSStream ?: continue
-    if (st.getCOSName(COSName.SUBTYPE) != COSName.IMAGE) continue
+    if (st.getCOSName(COSName.SUBTYPE) != COSName.IMAGE || st in masks || !plainPicture(st)) continue
     val filter = st.getDictionaryObject(COSName.FILTER)
     val jpeg = filter == COSName.DCT_DECODE || (filter is COSArray && filter.size() == 1 && filter.getObject(0) == COSName.DCT_DECODE)
     if (!jpeg) continue
@@ -173,7 +258,7 @@ private val SIZE_STEPS = listOf(80 to 0, 60 to 2400, 45 to 2000, 35 to 1600, 25 
 fun compressToSize(bytes: ByteArray, targetMB: String): ByteArray {
   val target = ((targetMB.toFloatOrNull() ?: 0f) * 1024 * 1024).toLong()
   if (target <= 0) fail(str(R.string.tools_err_enter_fit_size))
-  if (bytes.size <= target) return compress(bytes, 80) // already fits: only the lossless tidy-up
+  if (bytes.size <= target) return bytes // already fits: no quality given up for nothing
   var best = bytes
   for ((q, side) in SIZE_STEPS) {
     val out = compress(bytes, q, side)
@@ -280,15 +365,14 @@ fun splitHalf(bytes: ByteArray, mode: String): List<Named> = loadPdf(bytes).use 
   else listOf(listOf(0f, 0f, 1f, 0.5f), listOf(0f, 0.5f, 1f, 0.5f))
   val out = PDDocument()
   out.use {
-    for (p in src.pages) {
+    val twice = src.pages.flatMap { listOf(it, it) }
+    out.adopt(twice).forEachIndexed { i, q ->
+      val p = twice[i]
       val cb = p.cropBox
-      for (half in shown) {
-        val q = out.adopt(p)
-        val (x, y, w, h) = unrotate(half, p.rot)
-        val box = PDRectangle(cb.lowerLeftX + x * cb.width, cb.lowerLeftY + y * cb.height, w * cb.width, h * cb.height)
-        q.mediaBox = box
-        q.cropBox = box
-      }
+      val (x, y, w, h) = unrotate(shown[i % 2], p.rot)
+      val box = PDRectangle(cb.lowerLeftX + x * cb.width, cb.lowerLeftY + y * cb.height, w * cb.width, h * cb.height)
+      q.mediaBox = box
+      q.cropBox = box
     }
     listOf(Named("sliced", out.bytes()))
   }
@@ -331,11 +415,47 @@ private class Shown(val form: PDFormXObject, val w: Float, val h: Float, val rot
   val shownH get() = if (rot % 180 != 0) w else h
 }
 
+/** What an annotation looks like, and the transform fitting that into its place on the page. Null when it doesn't show. */
+private fun look(a: PDAnnotation): Pair<PDFormXObject, Matrix>? {
+  if (a.isHidden || a.isNoView || a.subtype == "Popup") return null
+  val form = a.normalAppearanceStream ?: return null
+  val r = a.rectangle ?: return null
+  val b = form.bBox ?: return null
+  val m = form.matrix
+  val corners = listOf(b.lowerLeftX, b.upperRightX).flatMap { x -> listOf(b.lowerLeftY, b.upperRightY).map { y -> x to y } }
+  val xs = corners.map { (x, y) -> x * m.scaleX + y * m.shearX + m.translateX }
+  val ys = corners.map { (x, y) -> x * m.shearY + y * m.scaleY + m.translateY }
+  val w = xs.max() - xs.min()
+  val h = ys.max() - ys.min()
+  if (w <= 0f || h <= 0f || r.width <= 0f || r.height <= 0f) return null
+  val sx = r.width / w
+  val sy = r.height / h
+  return form to Matrix(sx, 0f, 0f, sy, r.lowerLeftX - xs.min() * sx, r.lowerLeftY - ys.min() * sy)
+}
+
 private fun PDDocument.embedShown(p: PDPage): Shown {
   val cb = p.cropBox
-  val form = PDFormXObject(PDStream(this, p.contents, COSName.FLATE_DECODE))
+  val box = PDRectangle(cb.lowerLeftX, cb.lowerLeftY, cb.width, cb.height)
+  var form = PDFormXObject(PDStream(this, p.contents, COSName.FLATE_DECODE))
   form.resources = p.resources ?: PDResources()
-  form.bBox = PDRectangle(cb.lowerLeftX, cb.lowerLeftY, cb.width, cb.height)
+  form.bBox = box
+  // Annotations (filled form fields, highlights, ink) aren't part of the page's content, so they're drawn over it.
+  val marks = runCatching { p.annotations }.getOrDefault(emptyList()).mapNotNull { a -> runCatching { look(a) }.getOrNull() }
+  if (marks.isNotEmpty()) {
+    val page = form
+    form = PDFormXObject(this)
+    form.resources = PDResources()
+    form.bBox = box
+    PDFormContentStream(form).use { cs ->
+      cs.drawForm(page)
+      for ((mark, at) in marks) {
+        cs.saveGraphicsState()
+        cs.transform(at)
+        cs.drawForm(mark)
+        cs.restoreGraphicsState()
+      }
+    }
+  }
   form.setMatrix(AffineTransform.getTranslateInstance(-cb.lowerLeftX.toDouble(), -cb.lowerLeftY.toDouble()))
   return Shown(form, cb.width, cb.height, p.rot)
 }
@@ -406,11 +526,13 @@ fun nUp(bytes: ByteArray, perSheet: String, lines: Boolean): ByteArray {
             cs?.close()
             cs = PDPageContentStream(out, out.newPage(W, H)).also { s ->
               if (lines) { // hairline dividers in the gaps between cells
+                s.saveGraphicsState() // or the pages drawn next would take on the thin grey line
                 s.setStrokingColor(0.6f, 0.6f, 0.6f)
                 s.setLineWidth(0.5f)
                 for (col in 1 until cols) { s.moveTo(m + col * cw, m); s.lineTo(m + col * cw, H - m) }
                 for (row in 1 until rows) { s.moveTo(m, H - m - row * ch); s.lineTo(W - m, H - m - row * ch) }
                 s.stroke()
+                s.restoreGraphicsState()
               }
             }
           }
@@ -453,15 +575,18 @@ fun cropResize(bytes: ByteArray, mode: String, size: String, boxes: Map<String, 
   }
 }
 
+private const val WIN_ANSI = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ•˜™š›œžŸ" // what WinAnsi has beyond Latin-1
+
 // The standard fonts are WinAnsi, so a character they cannot write is folded to its plain form or dropped, rather
 // than failing the whole document. Editors show text through this too, so what you see is what the PDF gets.
 fun winAnsi(s: String): String = s
   .replace(Regex("[‘’]"), "'").replace(Regex("[“”]"), "\"").replace(Regex("[–—]"), "-").replace(Regex("₹\\s?"), "Rs. ")
-  .filter { it.code in 0x20..0x7E || it.code in 0xA0..0xFF }
+  .filter { it.code in 0x20..0x7E || it.code in 0xA0..0xFF || it in WIN_ANSI }
 
 class WatermarkLayout(val angle: Float, val size: Float, val textWidth: Float)
 
-// Diagonal watermark geometry in page points; the tool preview uses it too so both match.
+// Diagonal watermark geometry in points, for a page of this size as displayed (/Rotate applied); the tool preview uses
+// it too so both match.
 fun watermarkLayout(text: String, width: Float, height: Float, scale: Float): WatermarkLayout {
   val w1 = PDType1Font.HELVETICA_BOLD.getStringWidth(text) / 1000f
   val k = if (scale > 0) scale else 1f
@@ -491,19 +616,15 @@ fun watermark(bytes: ByteArray, typed: String, opacity: Float, scale: Float): By
     for (p in doc.pages) {
       // Centred on what a viewer shows (the crop box), as the preview is, not on the full media box.
       val cb = p.cropBox
-      val width = cb.width
-      val height = cb.height
-      val l = watermarkLayout(text, width, height, scale)
-      val cs = cos(l.angle)
-      val sn = sin(l.angle)
-      val up = l.size * 0.35f
+      val rot = p.rot
+      val (dw, dh) = if (rot % 180 != 0) cb.height to cb.width else cb.width to cb.height
+      val l = watermarkLayout(text, dw, dh, scale)
+      val h = l.size * 0.7f // about a capital's height, so the letters themselves sit in the middle
+      val at = placeTurned((1 - l.textWidth / dw) / 2, (1 - h / dh) / 2, l.textWidth, h, 0f, -(l.angle * 180 / PI).toFloat(), rot, cb.width, cb.height)
       doc.draw(p) {
         alpha(doc, opacity)
         setNonStrokingColor(0.82f, 0.27f, 0.17f)
-        putText(
-          font, l.size, text, cb.lowerLeftX + width / 2 - cs * l.textWidth / 2 + sn * up,
-          cb.lowerLeftY + height / 2 - sn * l.textWidth / 2 - cs * up, (l.angle * 180 / PI).toFloat(),
-        )
+        putText(font, l.size, text, cb.lowerLeftX + at.x, cb.lowerLeftY + at.y, at.rotate)
       }
     }
     doc.bytes()
@@ -558,7 +679,7 @@ fun organize(bytes: ByteArray, all: List<PageOrder>): ByteArray {
   if (order.isEmpty()) fail(str(R.string.tools_err_keep_one_page))
   return loadPdf(bytes).use { src ->
     PDDocument().use { out ->
-      for (o in order) out.adopt(src.getPage(o.i)).let { it.rotation = (it.rotation + o.rot) % 360 }
+      out.adopt(order.map { src.getPage(it.i) }).forEachIndexed { k, p -> p.rotation = (p.rotation + order[k].rot) % 360 }
       out.bytes()
     }
   }

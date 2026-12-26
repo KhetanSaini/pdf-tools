@@ -32,7 +32,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -54,7 +54,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -184,7 +186,7 @@ fun Review(
         val border by animateColorAsState(if (on) ScanUi.accent else Color.Transparent, label = "thumb")
         Box(
           Modifier.animateItem().size(62.dp, 76.dp).clip(RoundedCornerShape(8.dp)).background(ScanUi.panel).border(2.dp, border, RoundedCornerShape(8.dp))
-            .pointerInput(p.id, selecting) {
+            .pointerInput(p.id, selecting, i) {
               detectTapGestures(onLongPress = { toggle(p.id) }) { if (selecting) toggle(p.id) else scope.launch { pager.animateScrollToPage(i) } }
             },
           contentAlignment = Alignment.Center,
@@ -322,16 +324,16 @@ fun PagePreview(page: ScanPage, maxW: Dp, maxH: Dp, flat: Boolean) {
   val pending = page.shots.any { !it.rendered }
   Row(horizontalArrangement = Arrangement.spacedBy(gap.dp), verticalAlignment = Alignment.CenterVertically) {
     sheets.forEach { sheet ->
-      Box(Modifier.size((sheet.W * k).dp, (sheet.H * k).dp).then(if (!flat) Modifier.shadow(10.dp) else Modifier).background(Color.White).clip(RoundedCornerShape(0.dp))) {
+      Box(Modifier.size((sheet.W * k).dp, (sheet.H * k).dp).then(if (!flat) Modifier.shadow(10.dp) else Modifier).background(Color.White).clip(RoundedCornerShape(0.dp)), contentAlignment = AbsoluteAlignment.TopLeft) {
         sheet.items.forEach { it ->
           val sh = page.shots[it.img]
-          val bw = it.w * k
-          val bh = it.h * k
-          val iw = bw / it.crop.w
-          val ih = bh / it.crop.h
           val bmp = rememberBitmap(sh.out ?: sh.src, if (flat) 300 else 1600)
-          Box(Modifier.offset((it.x * k).dp, ((sheet.H - it.y - it.h) * k).dp).size(bw.dp, bh.dp).clip(RoundedCornerShape(0.dp))) {
-            if (bmp != null) Image(bmp, null, Modifier.offset((-it.crop.x * iw).dp, (-it.crop.y * ih).dp).size(iw.dp, ih.dp), contentScale = ContentScale.FillBounds)
+          // The whole image drawn scaled up and clipped to its crop, exactly as buildScanPdf does. Drawn rather than laid
+          // out: a child can't be wider than its box, and a paper page is the same in right-to-left languages.
+          Canvas(Modifier.absoluteOffset((it.x * k).dp, ((sheet.H - it.y - it.h) * k).dp).size((it.w * k).dp, (it.h * k).dp).clip(RoundedCornerShape(0.dp))) {
+            val iw = size.width / it.crop.w
+            val ih = size.height / it.crop.h
+            if (bmp != null) drawImage(bmp, dstOffset = IntOffset((-it.crop.x * iw).roundToInt(), (-it.crop.y * ih).roundToInt()), dstSize = IntSize(iw.roundToInt(), ih.roundToInt()))
           }
         }
         if (pending && !flat) Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.35f)), contentAlignment = Alignment.Center) { Spinner(ScanUi.accent) }
@@ -425,7 +427,10 @@ private fun AdjustSheet(shot: Shot, onCommit: (Float, Float) -> Unit, onApplyAll
 // -1..1 slider; shows the value live and re-renders the page only when the finger lifts.
 @Composable
 private fun ScanSlider(label: String, value: Float, onCommit: (Float) -> Unit) {
-  var v by remember(value) { mutableFloatStateOf(value) }
+  // One state and the latest callback: the gestures below keep running across edits and page swipes.
+  var v by remember { mutableFloatStateOf(value) }
+  LaunchedEffect(value) { v = value }
+  val commit by rememberUpdatedState(onCommit)
   var w by remember { mutableIntStateOf(1) }
   Column {
     Row {
@@ -435,12 +440,12 @@ private fun ScanSlider(label: String, value: Float, onCommit: (Float) -> Unit) {
     Box(
       Modifier.fillMaxWidth().height(36.dp).onSizeChanged { w = it.width }
         .pointerInput(Unit) {
-          detectTapGestures { v = (it.x / w * 2 - 1).coerceIn(-1f, 1f); onCommit((v * 100).roundToInt() / 100f) }
+          detectTapGestures { v = (it.x / w * 2 - 1).coerceIn(-1f, 1f); commit((v * 100).roundToInt() / 100f) }
         }
         .pointerInput(Unit) {
           detectDragGestures(
             onDragStart = { v = (it.x / w * 2 - 1).coerceIn(-1f, 1f) },
-            onDragEnd = { onCommit((v * 100).roundToInt() / 100f) },
+            onDragEnd = { commit((v * 100).roundToInt() / 100f) },
           ) { change, amount -> change.consume(); v = (v + amount.x / w * 2).coerceIn(-1f, 1f) }
         },
       contentAlignment = Alignment.CenterStart,
@@ -629,7 +634,7 @@ private fun DrawEditor(page: ScanPage, mode: String, onCancel: () -> Unit, onDon
     base = null
     var made: String? = null
     try {
-      base = processImage(shot.src, ProcessOptions(shot.corners, shot.rotation, shot.filter, shot.brightness, shot.contrast, maxSize = 1600)).also { made = it.path }
+      base = runCatching { processImage(shot.src, ProcessOptions(shot.corners, shot.rotation, shot.filter, shot.brightness, shot.contrast, maxSize = 1600)) }.getOrNull()?.also { made = it.path }
       kotlinx.coroutines.awaitCancellation()
     } finally {
       deleteQuietly(made)
@@ -782,10 +787,10 @@ private fun GradientSlider(brush: Brush, value: Float, onChange: (Float) -> Unit
     Modifier.fillMaxWidth().height(28.dp)
       .pointerInput(Unit) { detectTapGestures { onChange((it.x / size.width).coerceIn(0f, 1f)) } }
       .pointerInput(Unit) { detectHorizontalDragGestures { change, _ -> change.consume(); onChange((change.position.x / size.width).coerceIn(0f, 1f)) } },
-    contentAlignment = Alignment.CenterStart,
+    contentAlignment = AbsoluteAlignment.CenterLeft, // the gradient and the finger run left to right in every language
   ) {
     Box(Modifier.fillMaxWidth().height(14.dp).background(brush, CircleShape).border(1.dp, ScanUi.line, CircleShape))
-    Box(Modifier.offset(x = (maxWidth - 26.dp) * value).size(26.dp).background(Color.White, CircleShape).border(2.dp, ScanUi.raised, CircleShape))
+    Box(Modifier.absoluteOffset(x = (maxWidth - 26.dp) * value).size(26.dp).background(Color.White, CircleShape).border(2.dp, ScanUi.raised, CircleShape))
   }
 }
 

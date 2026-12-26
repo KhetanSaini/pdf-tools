@@ -147,7 +147,7 @@
   <string name="tools_opt_center">가운데</string>
   <string name="tools_opt_right">오른쪽</string>
   <string name="tools_opt_format">형식</string>
-  <string name="tools_opt_page_of_n">페이지 1 / N</string>
+  <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">시계 방향으로 회전</string>
   <string name="tools_opt_mirror">뒤집기</string>
   <string name="tools_opt_horizontal">가로</string>

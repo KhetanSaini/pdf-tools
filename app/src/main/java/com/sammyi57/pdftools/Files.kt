@@ -81,7 +81,7 @@ fun FilesTab() {
   val folder = folders.firstOrNull { it.first.path == folderPath }?.first
   val files = remember(version, folderPath) { listFiles(folderPath) }
   val all = remember(version) { listAllFiles() }
-  val scans = remember(version) { listDocs().mapNotNull { d -> d.pdf?.let { it.name to d.id } }.toMap() }
+  val scans = remember(version) { listDocs().asReversed().mapNotNull { d -> d.pdf?.let { pathOf(it.path) to d.id } }.toMap() } // by path: names repeat across folders
 
   // Opening Files also pulls in changes made in Drive.
   LaunchedEffect(Unit) { if (Backup.state.enabled) Backup.syncNow() }
@@ -96,15 +96,16 @@ fun FilesTab() {
   var moving by remember { mutableStateOf<Saved?>(null) }
   var deleteChoice by remember { mutableStateOf<DeleteChoice?>(null) }
   var exporting by remember { mutableStateOf<Pair<Saved, Boolean>?>(null) }
+  var problem by remember { mutableStateOf<Pair<String, String>?>(null) } // title and message of a rename that failed
 
-  val needle = query.trim().lowercase()
+  val needle = searchKey(query.trim())
   val filtered = files.filter {
     when (filter) {
       Filter.Pdf -> it.name.lowercase().endsWith(".pdf")
       Filter.Zip -> it.name.lowercase().endsWith(".zip")
       Filter.Recent -> System.currentTimeMillis() - it.modified < 7 * 86_400_000L
       Filter.All -> true
-    } && (needle.isEmpty() || it.name.lowercase().contains(needle))
+    } && (needle.isEmpty() || needle in searchKey(it.name))
   }
   val filteredBytes = filtered.sumOf { it.size }
   val subtitle = when {
@@ -228,21 +229,25 @@ fun FilesTab() {
         when (m) {
           is Menu.OfFile -> {
             val f = m.f
-            scans[f.name]?.let { id -> MenuRow(I.fileDocumentEditOutline, stringResource(R.string.files_edit_scan), onClick = pick { nav.scan(id) }) }
+            scans[f.path]?.let { id -> MenuRow(I.fileDocumentEditOutline, stringResource(R.string.files_edit_scan), onClick = pick { nav.scan(id) }) }
             MenuRow(I.shareVariantOutline, stringResource(R.string.files_share), onClick = pick { share(f.path, f.name) })
             if (kindOf(f.name) == DocKind.Pdf) {
               MenuRow(I.fileWordOutline, stringResource(R.string.files_save_word), onClick = pick { exporting = f to true })
               MenuRow(I.fileImageOutline, stringResource(R.string.files_save_jpeg), onClick = pick { exporting = f to false })
             }
             MenuRow(I.pencilOutline, stringResource(R.string.files_rename), onClick = pick {
-              prompt = PromptSpec(str(R.string.files_rename_file_title), str(R.string.files_rename_quoted, f.name), str(R.string.files_file_name), stem(f.name), str(R.string.files_save)) { relinkPdf(f.path, renameFile(f, it)) }
+              prompt = PromptSpec(str(R.string.files_rename_file_title), str(R.string.files_rename_quoted, f.name), str(R.string.files_file_name), stem(f.name), str(R.string.files_save)) {
+                try { relinkPdf(f.path, renameFile(f, it)) } catch (e: UserError) { problem = str(R.string.files_rename_file_title) to (e.message ?: "") }
+              }
             })
             MenuRow(I.folderMoveOutline, stringResource(R.string.files_move_to_folder), onClick = pick { moving = f })
             MenuRow(I.deleteOutline, stringResource(R.string.files_delete), color = c.accent, onClick = pick { deleteFile(f) })
           }
           is Menu.OfFolder -> {
             MenuRow(I.pencilOutline, stringResource(R.string.files_rename), onClick = pick {
-              prompt = PromptSpec(str(R.string.files_rename_folder_title), str(R.string.files_rename_quoted, m.f.name), str(R.string.files_folder_name), m.f.name, str(R.string.files_save)) { renameFolder(m.f.path, it) }
+              prompt = PromptSpec(str(R.string.files_rename_folder_title), str(R.string.files_rename_quoted, m.f.name), str(R.string.files_folder_name), m.f.name, str(R.string.files_save)) {
+                try { renameFolder(m.f.path, it) } catch (e: UserError) { problem = str(R.string.files_rename_folder_title) to (e.message ?: "") }
+              }
             })
             MenuRow(I.deleteOutline, stringResource(R.string.files_delete), color = c.accent, onClick = pick { deleteFolder(m.f, m.count) })
           }
@@ -252,6 +257,11 @@ fun FilesTab() {
   }
 
   prompt?.let { p -> PromptDialog(p.title, p.initial, p.subtitle, p.placeholder, p.submit, onClose = { prompt = null }, onSubmit = p.run) }
+  problem?.let { (title, message) ->
+    AppDialog({ problem = null }, title, message) {
+      Btn(stringResource(R.string.files_ok), Modifier.fillMaxWidth().padding(top = 18.dp), kind = BtnKind.Secondary) { problem = null }
+    }
+  }
   confirm?.let { cf -> ConfirmDialog(cf.title, cf.message, stringResource(R.string.files_delete), danger = true, onDismiss = { confirm = null }, onConfirm = cf.run) }
 
   deleteChoice?.let { d ->
@@ -474,9 +484,9 @@ private fun ColumnScope.DriveFiles(query: String, folder: String?, onOpenFolder:
     }
   }
 
-  val needle = query.trim().lowercase()
+  val needle = searchKey(query.trim())
   // Searching looks everywhere (inside this folder when one is open); otherwise show just this level.
-  val matches = if (needle.isNotEmpty()) all.filter { (folder == null || it.folder == folder) && "${it.folder}/${it.name}".lowercase().contains(needle) }
+  val matches = if (needle.isNotEmpty()) all.filter { (folder == null || it.folder == folder) && needle in searchKey("${it.folder}/${it.name}") }
   else all.filter { it.folder == (folder ?: "") }
   val shown = matches.filter {
     when (filter) {
@@ -583,7 +593,7 @@ private fun ColumnScope.DriveFiles(query: String, folder: String?, onOpenFolder:
     ConfirmDialog(
       stringResource(R.string.files_delete_folder_q),
       stringResource(R.string.files_delete_drive_folder_msg, name, all.count { it.folder == name }.let { pluralStringResource(R.plurals.files_n_files, it, it) }),
-      stringResource(R.string.files_delete), danger = true, requireTyping = "confirm", onDismiss = { deleting = null },
+      stringResource(R.string.files_delete), danger = true, requireTyping = stringResource(R.string.app_confirm_word), onDismiss = { deleting = null },
     ) { folderAct(name) { Backup.deleteFolder(name) } }
   }
 

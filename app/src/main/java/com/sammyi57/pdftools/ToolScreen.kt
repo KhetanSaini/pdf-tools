@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +57,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -107,14 +113,22 @@ private val detailFields get() = listOf(
 @Composable
 private fun DetailsEditor(p: EditorProps) {
   val file = p.file ?: return T(stringResource(R.string.screen_details_choose), Type.small, c.sub)
+  var failed by remember(file.path) { mutableStateOf(false) }
   LaunchedEffect(file.path) {
     if (p.value.str("for") == file.path) return@LaunchedEffect
     try {
       val now = withContext(Dispatchers.IO) { readDetails(File(file.path).readBytes()) }
       p.onChange { v -> now.entries.fold(v.with("for", file.path)) { acc, (k, s) -> acc.with(k, s) } }
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
+      failed = true
       p.onError(e.message ?: str(R.string.screen_err_read))
     }
+  }
+  if (p.value.str("for") != file.path) { // nothing to type into until they're read: that would overwrite it
+    if (!failed) Spinner(modifier = Modifier.padding(vertical = 24.dp))
+    return
   }
   Options(detailFields, p.value) { v -> p.onChange { v } }
   T(stringResource(R.string.screen_details_hint), Type.small, c.sub)
@@ -122,8 +136,79 @@ private fun DetailsEditor(p: EditorProps) {
 
 private fun stripPdf(name: String) = name.replace(Regex("\\.pdf$", RegexOption.IGNORE_CASE), "")
 
+// What an editor made for one particular PDF: page order, boxes, items, and the details it read ("for" and the rest).
+private val PER_FILE = setOf("order", "boxes", "items", "for", "title", "author", "subject", "keywords")
+
+/**
+ * A tool's work: its files, options and results. Belongs to the tool's place in navigation, so it outlives the screen,
+ * which goes when a preview opens over it or when the theme or language changes. Only ever in memory: it can hold a
+ * password.
+ */
+class ToolWork : ViewModel() {
+  private lateinit var tool: Tool
+  private val multi get() = tool.input == Input.Pdfs
+  var files by mutableStateOf<List<Picked>>(emptyList())
+  var opts by mutableStateOf<Opts>(NoOpts)
+  var busy by mutableStateOf("") // "run" | "preview"
+  var error by mutableStateOf("")
+  var results by mutableStateOf<List<Saved>>(emptyList())
+  var opening by mutableStateOf(false) // a draft's files, being checked for passwords
+  var locked by mutableStateOf<List<Picked>>(emptyList())
+  var naming by mutableStateOf<Pair<List<Output>, String>?>(null)
+  var parts by mutableStateOf<List<Named>?>(null) // a multi-file preview
+
+  /** Once per tool opened; a screen that comes back finds everything as it was. */
+  fun start(t: Tool, draft: ToolDraft?) {
+    if (::tool.isInitialized) return
+    tool = t
+    opts = draft?.opts ?: defaults(t.opts)
+    if (draft == null) return
+    opening = true
+    add(draft.files.map { it.toPicked() }) // the viewer hands its PDF over as a draft, and that one can be locked
+  }
+
+  /** Runs a job that can fail, showing why instead of crashing. */
+  fun attempt(job: suspend () -> Unit) {
+    viewModelScope.launch {
+      try {
+        job()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: OutOfMemoryError) {
+        error = str(R.string.screen_err_too_big)
+      } catch (e: Exception) {
+        error = e.message ?: str(R.string.screen_err_generic)
+      }
+    }
+  }
+
+  fun change(next: List<Picked>) {
+    // Edits belong to the PDF they were made on: a different one starts clean.
+    if (!multi && files.isNotEmpty() && next.firstOrNull()?.path != files[0].path) opts = JsonObject(opts - PER_FILE)
+    files = next
+    results = emptyList()
+    error = ""
+  }
+
+  fun append(more: List<Picked>) = change(if (multi) files + more else more)
+
+  // Encrypted PDFs are swapped for decrypted copies before any tool reads them. Those that need a password wait in
+  // `locked` and are asked for one at a time.
+  fun add(picked: List<Picked>) = attempt {
+    val ok = ArrayList<Picked>()
+    val need = ArrayList<Picked>()
+    for (p in if (multi) picked else picked.take(1)) {
+      val path = withContext(Dispatchers.IO) { runCatching { unlockPdf(p.path, "") }.getOrElse { p.path } } // unreadable: let the tool explain
+      if (path != null) ok.add(p.copy(path = path)) else need.add(p)
+    }
+    if (ok.isNotEmpty()) append(ok)
+    locked = need
+    opening = false
+  }
+}
+
 @Composable
-fun ToolScreen(id: String, resume: Boolean) {
+fun ToolScreen(id: String, resume: Boolean, owner: ViewModelStoreOwner) {
   val nav = LocalNav.current
   val tool = toolById(id)
   if (tool == null) {
@@ -131,62 +216,52 @@ fun ToolScreen(id: String, resume: Boolean) {
     return
   }
   val scope = rememberCoroutineScope()
-  val draft = remember { Drafts.current?.takeIf { resume && it.tool == tool.id } }
-  var files by remember { mutableStateOf<List<Picked>>(draft?.files?.map { it.toPicked() } ?: emptyList()) }
-  var opts by remember { mutableStateOf<Opts>(draft?.opts ?: defaults(tool.opts)) }
-  var busy by remember { mutableStateOf("") } // "run" | "preview"
-  var error by remember { mutableStateOf("") }
-  var results by remember { mutableStateOf<List<Saved>>(emptyList()) }
+  // Whether the saved draft is this screen's. Saved, so the work comes back even after the system has closed the app.
+  var owns by rememberSaveable { mutableStateOf(resume) }
+  val work = remember { ViewModelProvider(owner)[ToolWork::class.java].also { w -> w.start(tool, Drafts.current?.takeIf { owns && it.tool == tool.id }) } }
+  var files by work::files
+  var opts by work::opts
+  var busy by work::busy
+  var error by work::error
+  var results by work::results
+  var locked by work::locked
+  var naming by work::naming
+  var parts by work::parts
   var appFiles by remember { mutableStateOf(false) }
-  var locked by remember { mutableStateOf<List<Picked>>(emptyList()) }
-  var naming by remember { mutableStateOf<Pair<List<Output>, String>?>(null) }
-  var parts by remember { mutableStateOf<List<Named>?>(null) } // a multi-file preview
   val multi = tool.input == Input.Pdfs
-  val ready = files.size >= (if (multi) tool.min ?: 2 else 1)
+  // These two editors first read the PDF; run before that, they would save it blank.
+  val loaded = when (tool.id) { "metadata" -> opts.str("for") == files.firstOrNull()?.path; "organize" -> "order" in opts; else -> true }
+  val ready = loaded && files.size >= (if (multi) tool.min ?: 2 else 1)
   val hasEditor = tool.id in EDITOR_IDS
 
   // Autosave while there's unfinished work, kept after going back or closing the app; finishing or clearing drops it.
   // Only touches the saved draft once this screen has work of its own, so peeking at a tool keeps an older draft.
-  val owns = remember { mutableStateOf(draft != null) }
-  LaunchedEffect(files, opts, results) {
+  LaunchedEffect(files, opts, results, work.opening, locked) {
+    if (work.opening || (files.isEmpty() && locked.isNotEmpty())) return@LaunchedEffect // the draft's files aren't in yet
     if (files.isNotEmpty() && results.isEmpty()) {
-      owns.value = true
+      owns = true
       val kept = if (opts.containsKey("password")) opts.with("password", "") else opts // never on disk
       Drafts.set(ToolDraft(tool.id, files.map { it.toDraft() }, kept))
-    } else if (owns.value) Drafts.set(null)
+    } else if (owns && Drafts.current?.tool == tool.id) Drafts.set(null)
   }
 
-  val changeFiles = { next: List<Picked> -> files = next; results = emptyList(); error = "" }
-  val append = { more: List<Picked> -> files = if (multi) files + more else more; results = emptyList(); error = "" }
-
-  // Encrypted PDFs are swapped for decrypted copies before any tool reads them. Those that need a password wait in
-  // `locked` and are asked for one at a time.
-  val addFiles = { picked: List<Picked> ->
-    scope.launch {
-      val ok = ArrayList<Picked>()
-      val need = ArrayList<Picked>()
-      for (p in if (multi) picked else picked.take(1)) {
-        val path = withContext(Dispatchers.IO) { runCatching { unlockPdf(p.path, "") }.getOrElse { p.path } } // unreadable: let the tool explain
-        if (path != null) ok.add(p.copy(path = path)) else need.add(p)
-      }
-      if (ok.isNotEmpty()) append(ok)
-      locked = need
-    }
-    Unit
-  }
-  val pickDevice = { scope.launch { addFiles(pickPdfs(multi)) }; Unit }
+  val changeFiles = { next: List<Picked> -> work.change(next) }
+  val pickDevice = { scope.launch { work.add(pickPdfs(multi)) }; Unit }
 
   val exec = { mode: String ->
-    scope.launch {
-      busy = mode
-      error = ""
-      results = emptyList()
+    // As they are now: a file removed while it runs changes neither the result nor its name.
+    val picked = files
+    val chosen = opts
+    busy = mode
+    error = ""
+    results = emptyList()
+    work.attempt {
       try {
         val outs = withContext(Dispatchers.Default) {
-          val inputs = files.map { Named(it.name, File(it.path).readBytes()) }
-          tool.run(inputs, opts)
+          val inputs = picked.map { Named(it.name, File(it.path).readBytes()) }
+          tool.run(inputs, chosen)
         }
-        val base = stripPdf(files[0].name)
+        val base = stripPdf(picked[0].name)
         val nameOf = { o: Output -> if (o.full) o.name else if (o.name.isNotEmpty()) "$base-${o.name}" else base }
         when {
           mode == "preview" && outs.size == 1 -> withContext(Dispatchers.IO) { saveTemp("${nameOf(outs[0])} (preview).pdf", outs[0].bytes) }.let { openFile(it.path, it.name) }
@@ -194,16 +269,10 @@ fun ToolScreen(id: String, resume: Boolean) {
           outs.all { it.full } -> results = withContext(Dispatchers.IO) { outs.map { saveBytes(it.name, it.ext, it.bytes) } } // already named per input
           else -> naming = outs to if (outs.size == 1) nameOf(outs[0]) else base
         }
-      } catch (e: UserError) {
-        error = e.message ?: ""
-      } catch (_: OutOfMemoryError) {
-        error = str(R.string.screen_err_too_big)
-      } catch (e: Exception) {
-        error = e.message ?: str(R.string.screen_err_generic)
+      } finally {
+        busy = ""
       }
-      busy = ""
     }
-    Unit
   }
 
   // Saving asks for a name first, filled in with the usual one ("Report-compressed"). For several outputs (splits) the
@@ -212,12 +281,12 @@ fun ToolScreen(id: String, resume: Boolean) {
   val saveAs = { outs: List<Output>, typed: String ->
     val name = typed.replace(Regex("\\.(pdf|zip)$", RegexOption.IGNORE_CASE), "")
     naming = null
-    scope.launch {
+    error = ""
+    work.attempt {
       results = withContext(Dispatchers.IO) {
         outs.map { o -> saveBytes(if (outs.size == 1) name else if (o.full) o.name else if (o.name.isNotEmpty()) "$name-${o.name}" else name, o.ext, o.bytes) }
       }
     }
-    Unit
   }
 
   Screen(bottom = 40.dp) {
@@ -237,7 +306,8 @@ fun ToolScreen(id: String, resume: Boolean) {
     }
 
     StepHead(1, stringResource(if (multi) R.string.screen_choose_pdfs else R.string.screen_choose_pdf))
-    if (files.isEmpty()) {
+    if (work.opening) Spinner(modifier = Modifier.padding(vertical = 24.dp))
+    else if (files.isEmpty()) {
       Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         PickerCard(stringResource(R.string.screen_device_storage), stringResource(R.string.screen_device_storage_sub), I.fileDocumentOutline, c.quiet, c.onQuiet, Modifier.weight(1f), pickDevice)
         PickerCard(stringResource(R.string.screen_app_files), stringResource(if (Backup.state.enabled) R.string.screen_app_files_sub_drive else R.string.screen_app_files_sub), I.folderOutline, c.accentSoft, c.accent, Modifier.weight(1f)) { appFiles = true }
@@ -300,7 +370,7 @@ fun ToolScreen(id: String, resume: Boolean) {
         }
         if (results.size > 1) {
           Btn(stringResource(R.string.screen_share_zip), Modifier.fillMaxWidth().padding(top = 10.dp), I.folderZipOutline, BtnKind.Secondary) {
-            scope.launch {
+            work.attempt {
               val z = withContext(Dispatchers.IO) { saveBytes("${files.firstOrNull()?.name?.let(::stripPdf) ?: "export"}-all", "zip", zipFiles(results.map { Named(it.name, File(it.path).readBytes()) })) }
               share(z.path, z.name)
             }
@@ -311,9 +381,12 @@ fun ToolScreen(id: String, resume: Boolean) {
     }
   }
 
-  if (appFiles) AppFilesPicker(multi, files.map { it.path }, { appFiles = false }) { picked -> addFiles(if (multi) picked.filter { p -> files.none { it.path == p.path } } else picked) }
+  if (appFiles) AppFilesPicker(multi, files.map { it.path }, { appFiles = false }) { picked, unticked ->
+    if (files.any { it.path in unticked }) changeFiles(files.filter { it.path !in unticked })
+    work.add(if (multi) picked.filter { p -> files.none { it.path == p.path } } else picked)
+  }
   locked.firstOrNull()?.let { f ->
-    PasswordDialog(f, { path -> append(listOf(f.copy(path = path))); locked = locked.drop(1) }) { locked = locked.drop(1) }
+    PasswordDialog(f, { path -> work.append(listOf(f.copy(path = path))); locked = locked.drop(1) }) { locked = locked.drop(1) }
   }
   parts?.let { list ->
     // Preview of a tool that makes several files: one temp file at a time, so parts open one at a time.
@@ -321,7 +394,7 @@ fun ToolScreen(id: String, resume: Boolean) {
       Group(Modifier.padding(top = 14.dp)) {
         list.forEachIndexed { i, p ->
           ListRow(stem(p.name), first = i == 0, lead = { DocGlyph() }, subtitle = fmtSize(p.bytes.size.toLong()), marquee = true, chevron = true, onClick = {
-            scope.launch { withContext(Dispatchers.IO) { saveTemp("${p.name} (preview).pdf", p.bytes) }.let { openFile(it.path, it.name) } }
+            work.attempt { withContext(Dispatchers.IO) { saveTemp("${p.name} (preview).pdf", p.bytes) }.let { openFile(it.path, it.name) } }
           })
         }
       }
@@ -418,14 +491,15 @@ private fun OrganizeEditor(p: EditorProps) {
   var thumbs by remember(file.path) { mutableStateOf<List<Thumb>?>(null) }
   val order = p.value.get<List<PageOrder>>("order") ?: emptyList()
   val set = { o: List<PageOrder> -> p.onChange { it.put("order", o) } }
-  val restored = remember { mutableStateOf(order.isNotEmpty()) } // a resumed draft's order survives the first load
 
   LaunchedEffect(file.path) {
     // Page sizes come from Android's PDF renderer, which reads a big PDF without parsing it all.
     try {
       val sizes = withContext(Dispatchers.IO) { pageSizes(file.path) }
       pages = sizes
-      if (restored.value) restored.value = false else set(sizes.indices.map { PageOrder(it) })
+      if (order.size != sizes.size) set(sizes.indices.map { PageOrder(it) }) // one already made for this PDF stays
+    } catch (e: CancellationException) {
+      throw e
     } catch (_: Exception) {
       p.onError(str(R.string.screen_err_read_damaged))
     }
@@ -490,16 +564,13 @@ private fun OrganizeTile(o: PageOrder, k: Int, size: Pair<Int, Int>?, thumb: Thu
 private fun WatermarkEditor(p: EditorProps) {
   val file = p.file
   val text = winAnsi(p.value.str("text")).trim() // exactly what the stamp will say
-  var page by remember(file?.path) { mutableStateOf<Triple<Pair<Float, Float>, Int, Thumb>?>(null) } // stored size, rotation, render
+  var page by remember(file?.path) { mutableStateOf<Pair<Pair<Int, Int>, Thumb>?>(null) } // size as displayed, render
   LaunchedEffect(file?.path) {
     if (file == null) return@LaunchedEffect
     try {
-      page = withContext(Dispatchers.IO) {
-        val (w, h) = pageSizes(file.path)[0]
-        val rot = pageRotations(file.path).firstOrNull() ?: 0
-        // pageSizes is as displayed; the layout wants the page as the PDF stores it.
-        Triple(if (rot % 180 != 0) h.toFloat() to w.toFloat() else w.toFloat() to h.toFloat(), rot, renderThumbs(file.path, 480, 1)[0])
-      }
+      page = withContext(Dispatchers.IO) { pageSizes(file.path)[0] to renderThumbs(file.path, 480, 1)[0] }
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
       p.onError(e.message ?: str(R.string.screen_err_read))
     }
@@ -510,23 +581,25 @@ private fun WatermarkEditor(p: EditorProps) {
       file == null -> T(stringResource(R.string.screen_wm_choose), Type.small, c.sub, align = TextAlign.Center)
       pg == null -> Spinner()
       else -> {
-        val (stored, rot, t) = pg
+        val (size, t) = pg
+        val pw = size.first.toFloat()
+        val ph = size.second.toFloat()
         val fit = min(maxWidth.value / t.width, 320f / t.height)
         val w = t.width * fit
         val h = t.height * fit
-        val k = hypot(w, h) / hypot(stored.first, stored.second) // page points -> preview dp
+        val k = hypot(w, h) / hypot(pw, ph) // page points -> preview dp
         val img = rememberBitmap(t.path, 600)
         Box(Modifier.size(w.dp, h.dp).background(c.page).clip(RoundedCornerShape(2.dp)), contentAlignment = Alignment.Center) {
           if (img != null) Image(img, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
           if (text.isNotEmpty()) {
-            val l = watermarkLayout(text, stored.first, stored.second, p.value.str("scale").toFloatOrNull() ?: 1f)
+            val l = watermarkLayout(text, pw, ph, p.value.str("scale").toFloatOrNull() ?: 1f)
             val alpha by animateFloatAsState(p.value.str("opacity").toFloatOrNull() ?: 0.2f, label = "wm")
-            val size by animateFloatAsState(l.size * k, label = "wmSize")
+            val fontSize by animateFloatAsState(l.size * k, label = "wmSize")
             T(
               text,
-              TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold, fontSize = with(LocalDensity.current) { size.dp.toSp() }),
+              TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold, fontSize = with(LocalDensity.current) { fontSize.dp.toSp() }),
               Color(0xFFD1452B), // matches the stamped rgb
-              Modifier.wrapContentSize(unbounded = true).graphicsLayer { this.alpha = alpha; rotationZ = rot - (l.angle * 180 / Math.PI).toFloat() },
+              Modifier.wrapContentSize(unbounded = true).graphicsLayer { this.alpha = alpha; rotationZ = -(l.angle * 180 / Math.PI).toFloat() },
               maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Visible,
             )
           }

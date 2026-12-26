@@ -147,7 +147,7 @@
   <string name="tools_opt_center">По центру</string>
   <string name="tools_opt_right">Справа</string>
   <string name="tools_opt_format">Формат</string>
-  <string name="tools_opt_page_of_n">Страница 1 из N</string>
+  <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">Повернуть по часовой стрелке на</string>
   <string name="tools_opt_mirror">Отражение</string>
   <string name="tools_opt_horizontal">По горизонтали</string>

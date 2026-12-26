@@ -147,7 +147,7 @@
   <string name="tools_opt_center">মাঝে</string>
   <string name="tools_opt_right">ডানে</string>
   <string name="tools_opt_format">ফরম্যাট</string>
-  <string name="tools_opt_page_of_n">পেজ 1 / N</string>
+  <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">ঘড়ির কাঁটার দিকে ঘোরান</string>
   <string name="tools_opt_mirror">মিরর</string>
   <string name="tools_opt_horizontal">অনুভূমিক</string>

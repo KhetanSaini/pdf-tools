@@ -150,7 +150,8 @@
   <string name="tools_opt_center">Center</string>
   <string name="tools_opt_right">Right</string>
   <string name="tools_opt_format">Format</string>
-  <!-- A page-number style: "N" stands for the total number of pages -->
+  <!-- A page-number style: "N" stands for the total number of pages. English in every language: it's what the PDF gets,
+       since its built-in font can't draw every script -->
   <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">Rotate clockwise by</string>
   <string name="tools_opt_mirror">Mirror</string>

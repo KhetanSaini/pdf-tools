@@ -147,7 +147,7 @@
   <string name="tools_opt_center">Mitte</string>
   <string name="tools_opt_right">Rechts</string>
   <string name="tools_opt_format">Format</string>
-  <string name="tools_opt_page_of_n">Seite 1 von N</string>
+  <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">Im Uhrzeigersinn drehen um</string>
   <string name="tools_opt_mirror">Spiegeln</string>
   <string name="tools_opt_horizontal">Horizontal</string>

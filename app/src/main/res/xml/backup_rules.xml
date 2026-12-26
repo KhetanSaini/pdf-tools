@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older: settings only, no documents. xml-v28 adds the documents for phone-to-phone moves. -->
+<full-backup-content>
+  <include domain="file" path="theme.txt" />
+  <include domain="file" path="language.txt" />
+  <include domain="file" path="pinned-tools.txt" />
+  <include domain="file" path="star.txt" />
+  <include domain="file" path="consent.json" />
+</full-backup-content>

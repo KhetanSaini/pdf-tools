@@ -147,7 +147,7 @@
   <string name="tools_opt_center">Tengah</string>
   <string name="tools_opt_right">Kanan</string>
   <string name="tools_opt_format">Format</string>
-  <string name="tools_opt_page_of_n">Halaman 1 dari N</string>
+  <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">Putar searah jarum jam sebesar</string>
   <string name="tools_opt_mirror">Cermin</string>
   <string name="tools_opt_horizontal">Horizontal</string>

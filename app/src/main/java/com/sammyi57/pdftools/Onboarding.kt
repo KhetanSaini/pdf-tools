@@ -101,7 +101,7 @@ private fun OnboardingBody(themeDark: Boolean, onDone: () -> Unit) {
   val pager = rememberPagerState { PAGES }
   val looks = rememberPagerState(initialPage = LOOKS.indexOfFirst { it.pref == ThemeState.pref }.coerceAtLeast(0)) { LOOKS.size }
   val scope = rememberCoroutineScope()
-  var pinned by remember { mutableStateOf(listOf<String>()) }
+  var pinned by remember { mutableStateOf(Pins.ids) } // already some when new terms bring the tour back
   val page = pager.currentPage
   val last = PAGES - 1
   val go = { to: Int -> scope.launch { pager.animateScrollToPage(to) }; Unit }
@@ -124,7 +124,8 @@ private fun OnboardingBody(themeDark: Boolean, onDone: () -> Unit) {
 
   // Finishing applies what was chosen: the pins and the look. Skip leaves everything as it was.
   val finish = {
-    pinned.forEach { if (it !in Pins.ids) Pins.toggle(it) }
+    val before = Pins.ids
+    ((before - pinned.toSet()) + (pinned - before.toSet())).forEach { Pins.toggle(it) }
     if (LOOKS[looks.currentPage].pref != ThemeState.pref) ThemeState.set(LOOKS[looks.currentPage].pref)
     onDone()
   }
@@ -255,11 +256,11 @@ private fun PageTools(pinned: List<String>, onToggle: (String) -> Unit) {
     Title(stringResource(R.string.app_onb_pin_title), stringResource(R.string.app_onb_pin_sub))
     Spacer(Modifier.height(22.dp))
     TOOLS.forEach { t ->
-      val on = t.id in pinned || t.id in Pins.ids
+      val on = t.id in pinned
       val shape = RoundedCornerShape(20.dp)
       Row(
         Modifier.padding(bottom = 8.dp).fillMaxWidth().height(64.dp)
-          .tap(shape = shape, scaleTo = 0.98f, label = stringResource(if (on) R.string.app_onb_unpin else R.string.app_onb_pin, t.title)) { if (t.id !in Pins.ids) onToggle(t.id) }
+          .tap(shape = shape, scaleTo = 0.98f, label = stringResource(if (on) R.string.app_onb_unpin else R.string.app_onb_pin, t.title)) { onToggle(t.id) }
           .background(ROW, shape).padding(start = 12.dp, end = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {

@@ -188,7 +188,7 @@ fun PdfViewerScreen(path: String, name: String) {
         val tmp = File(appContext.cacheDir, "marked-${System.nanoTime()}.pdf")
         withContext(Dispatchers.IO) { writeMarks(File(path), password, marks.toList(), tmp) }
         if (inFiles(path)) {
-          withContext(Dispatchers.IO) { tmp.copyTo(File(path), overwrite = true); tmp.delete() }
+          withContext(Dispatchers.IO) { replaceFile(tmp, File(path)) }
           Store.changed()
           stopMarking()
           rev++

@@ -29,13 +29,16 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +55,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
@@ -59,25 +63,29 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 // Redact, Crop & Resize and Fill & Sign share one way of working on a PDF: a page at a time on a stage that keeps its
 // height (so changing pages never shifts the screen), a page bar, and a strip of every page to jump around in.
 
 private val MAX_H = 460.dp
 
-private class Pages(val path: String) {
+private class Pages(val path: String, at: MutableIntState) {
   var count by mutableIntStateOf(0)
-  var index by mutableIntStateOf(0)
+  var index by at
   var img by mutableStateOf<Pair<Int, Thumb>?>(null)
   var thumbs by mutableStateOf<List<Thumb>?>(null)
   val loading get() = img?.first != index
@@ -86,9 +94,16 @@ private class Pages(val path: String) {
 
 @Composable
 private fun rememberPages(file: Picked, onError: (String) -> Unit): Pages {
-  val s = remember(file.path) { Pages(file.path) }
+  val at = rememberSaveable(file.path) { mutableIntStateOf(0) } // back from a preview, the same page is open
+  val s = remember(at) { Pages(file.path, at) }
   LaunchedEffect(file.path) {
-    try { s.count = withContext(Dispatchers.IO) { pageSizes(file.path).size } } catch (_: Exception) { onError(str(R.string.screen_err_read)) }
+    try {
+      s.count = withContext(Dispatchers.IO) { pageSizes(file.path).size }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      onError(str(R.string.screen_err_read))
+    }
     // Same size as Organize's, so each tool reuses the other's cached renders.
     s.thumbs = withContext(Dispatchers.IO) { runCatching { renderThumbs(file.path, 200) }.getOrNull() }
   }
@@ -119,11 +134,14 @@ private fun PageStage(pages: Pages, clip: Boolean = true, overlay: @Composable B
     val h = (t.height * k).dp
     val d = LocalDensity.current
     val frame = Frame(w, h, with(d) { w.toPx() }, with(d) { h.toPx() }, bmp)
-    Box(Modifier.size(w, h).shadow(4.dp).then(if (clip) Modifier.clip(RoundedCornerShape(2.dp)) else Modifier).background(c.page)) {
-      Image(bmp, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
-      overlay(frame)
-      val veil by animateFloatAsState(if (pages.loading) 0.6f else 0f, label = "veil")
-      if (veil > 0f) Box(Modifier.fillMaxSize().graphicsLayer { alpha = veil }.background(c.page), contentAlignment = Alignment.Center) { Spinner() }
+    // Left to right whatever the language: positions on the page count from its left edge, as in the PDF.
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+      Box(Modifier.size(w, h).shadow(4.dp, clip = false).then(if (clip) Modifier.clip(RoundedCornerShape(2.dp)) else Modifier).background(c.page)) {
+        Image(bmp, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+        overlay(frame)
+        val veil by animateFloatAsState(if (pages.loading) 0.6f else 0f, label = "veil")
+        if (veil > 0f) Box(Modifier.fillMaxSize().graphicsLayer { alpha = veil }.background(c.page), contentAlignment = Alignment.Center) { Spinner() }
+      }
     }
   }
 }
@@ -181,16 +199,6 @@ private fun PageStrip(pages: Pages, marked: (Int) -> Boolean) {
   }
 }
 
-/** A different PDF starts clean; the first one keeps what it had, which may come from a resumed draft. */
-@Composable
-private fun ResetOnNewFile(file: Picked, key: String, p: EditorProps) {
-  val shown = remember { mutableStateOf(file.path) }
-  LaunchedEffect(file.path) {
-    if (file.path != shown.value) p.onChange { kotlinx.serialization.json.JsonObject(it - key) }
-    shown.value = file.path
-  }
-}
-
 // ── Redact ──────────────────────────────────────────────────────────────────
 
 private const val TAP = 0.012f // a drag smaller than this (fraction of the page) is a tap: it removes the box under it
@@ -198,7 +206,6 @@ private const val TAP = 0.012f // a drag smaller than this (fraction of the page
 @Composable
 fun RedactEditor(p: EditorProps) {
   val file = p.file ?: return T(stringResource(R.string.screen_redact_choose), Type.small, c.sub)
-  ResetOnNewFile(file, "boxes", p)
   val pages = rememberPages(file, p.onError)
   val boxes = p.value.get<Map<String, List<List<Float>>>>("boxes") ?: emptyMap()
   val onPage = boxes[pages.index.toString()] ?: emptyList()
@@ -283,7 +290,6 @@ fun PdfCropEditor(p: EditorProps) {
     T(stringResource(R.string.screen_resize_note), Type.small, c.sub)
     return
   }
-  ResetOnNewFile(file, "boxes", p)
   val pages = rememberPages(file, p.onError)
   val boxes = p.value.get<Map<String, List<Float>>>("boxes") ?: emptyMap()
   val stored = boxes[pages.index.toString()]
@@ -318,6 +324,8 @@ fun PdfCropEditor(p: EditorProps) {
           all -> str(R.string.screen_nothing_all)
           else -> str(R.string.screen_nothing_page)
         }
+      } catch (e: CancellationException) {
+        throw e
       } catch (_: Exception) {
         p.onError(str(R.string.screen_err_auto_crop))
       }
@@ -412,7 +420,6 @@ private fun hexColor(hex: String) = Color(android.graphics.Color.parseColor(if (
 fun FillSignEditor(p: EditorProps) {
   val scope = rememberCoroutineScope()
   val file = p.file ?: return T(stringResource(R.string.screen_fill_choose), Type.small, c.sub)
-  ResetOnNewFile(file, "items", p)
   val pages = rememberPages(file, p.onError)
   val items = p.value.get<List<SignItem>>("items") ?: emptyList()
   var sel by remember(file.path) { mutableIntStateOf(-1) }
@@ -425,7 +432,14 @@ fun FillSignEditor(p: EditorProps) {
   val edit = { i: Int, fn: (SignItem) -> SignItem -> set { l -> l.mapIndexed { j, x -> if (j == i) fn(x) else x } } }
   val add = { it: SignItem -> set { l -> (l + it).also { n -> sel = n.size - 1 } } }
   val scale = { i: Int, by: Float ->
-    edit(i) { it -> if (it.kind == "text") it.copy(size = (it.size * by).coerceIn(0.008f, 0.3f)) else it.copy(w = (it.w * by).coerceIn(0.04f, 1f), h = (it.h * by).coerceIn(0.02f, 1f)) }
+    edit(i) { it ->
+      if (it.kind == "text") it.copy(size = (it.size * by).coerceIn(0.008f, 0.3f))
+      else {
+        // Both sides stop together at the limits, so a picture keeps its shape.
+        val k = if (by > 1) min(by, max(1f, min(1 / it.w, 1 / it.h))) else max(by, min(1f, max(0.04f / it.w, 0.02f / it.h)))
+        it.copy(w = it.w * k, h = it.h * k)
+      }
+    }
   }
   // Turns the selected item clockwise, kept within -180..180 so the label reads naturally.
   val turn = { by: Float -> if (sel in items.indices) edit(sel) { it.copy(angle = ((((it.angle + by) % 360) + 540) % 360 - 180).let { a -> if (a == -180f) 180f else a }) } }
@@ -457,9 +471,11 @@ fun FillSignEditor(p: EditorProps) {
               onDragCancel = { drag = null },
             ) { change, amount ->
               change.consume()
-              total += amount
-              // Kept on the page: a picture wholly, a line of text (whose width isn't known here) by its start and height.
               val s = latestItems.getOrNull(i) ?: return@detectDragGestures
+              // The finger moves in the item's own turned frame: turned back into the page's.
+              val turned = Math.toRadians(s.angle.toDouble()).toFloat()
+              total += Offset(amount.x * cos(turned) - amount.y * sin(turned), amount.x * sin(turned) + amount.y * cos(turned))
+              // Kept on the page: a picture wholly, a line of text (whose width isn't known here) by its start and height.
               val (w, h) = if (s.kind == "image") s.w to s.h else 0.05f to s.size
               drag = Triple(i, min((sx + total.x / f.wPx).coerceIn(0f, 1f), max(0f, 1 - w)), min((sy + total.y / f.hPx).coerceIn(0f, 1f), max(0f, 1 - h)))
             }
@@ -523,15 +539,17 @@ fun FillSignEditor(p: EditorProps) {
 
   // A picture onto the page: copied under the app's own files (so a resumed draft still finds it after the cache is
   // cleared), its width a share of the page and its height following from its shape on screen.
-  val addPicture = { path: String ->
+  val addPicture = add@{ path: String ->
     val png = mimeOfPicked(path) == "image/png"
     val b = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
     android.graphics.BitmapFactory.decodeFile(path, b)
     val aspect = b.outHeight.toFloat().coerceAtLeast(1f) / b.outWidth.toFloat().coerceAtLeast(1f)
     val (fw, fh) = frame ?: (1f to 1f)
     val keep = File(appContext.filesDir, "sign-images").apply { mkdirs() }.let { File(it, "${uid()}.${if (png) "png" else "jpg"}") }
-    File(path).copyTo(keep, true)
-    add(SignItem(pages.index, "image", 0.1f, 0.1f, w = IMG_W, h = IMG_W * fw * aspect / fh, uri = keep.path))
+    if (runCatching { File(path).copyTo(keep, true) }.isFailure) return@add p.onError(str(R.string.screen_err_generic))
+    val h = IMG_W * fw * aspect / fh
+    val k = min(1f, 0.85f / h) // a very tall picture still fits on the page
+    add(SignItem(pages.index, "image", 0.1f, 0.1f, w = IMG_W * k, h = h * k, uri = keep.path))
   }
   var signing by remember { mutableStateOf(false) }
   Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -545,7 +563,7 @@ fun FillSignEditor(p: EditorProps) {
       }
     }
   }
-  if (signing) SignaturePad({ signing = false }) { f -> signing = false; addPicture(f.path) }
+  if (signing) SignaturePad({ signing = false }) { f -> signing = false; if (f != null) addPicture(f.path) else p.onError(str(R.string.screen_err_generic)) }
   PageStrip(pages) { i -> items.any { it.page == i } }
   T(
     if (items.isNotEmpty()) pluralStringResource(R.plurals.screen_items_added, items.size, items.size)
@@ -562,7 +580,7 @@ fun FillSignEditor(p: EditorProps) {
       // The page gets Helvetica, which only writes Latin text: store what it can write, and say what it can't.
       val text = winAnsi(typed).trim()
       if (text.isEmpty()) return@PromptDialog p.onError(str(R.string.screen_err_text_latin))
-      if (Regex("[^\\x20-\\x7E\\xA0-\\xFF‘’“”–—₹]").containsMatchIn(typed)) p.onError(str(R.string.screen_err_text_dropped))
+      if (typed.any { winAnsi(it.toString()).isEmpty() }) p.onError(str(R.string.screen_err_text_dropped))
       if (t == -1) add(SignItem(pages.index, "text", 0.1f, 0.1f, size = TEXT_SIZE, text = text)) else edit(t) { it.copy(text = text) }
     }
   }
@@ -579,9 +597,9 @@ private fun savedSignature(): File? = signatureDir.listFiles()?.filter { it.isFi
 
 private const val SIGN_INK = 0xFF0F172A.toInt() // INK, the dark blue-black of a pen
 
-/** Shows the saved signature to use again, or a pad to draw one (and redraw it any time). */
+/** Shows the saved signature to use again, or a pad to draw one (and redraw it any time). `onUse` gets null if it couldn't be saved. */
 @Composable
-private fun SignaturePad(onClose: () -> Unit, onUse: (File) -> Unit) {
+private fun SignaturePad(onClose: () -> Unit, onUse: (File?) -> Unit) {
   val saved = remember { savedSignature() }
   var drawing by remember { mutableStateOf(saved == null) }
   val strokes = remember { androidx.compose.runtime.mutableStateListOf<List<Offset>>() }
@@ -617,7 +635,7 @@ private fun SignaturePad(onClose: () -> Unit, onUse: (File) -> Unit) {
     Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
       if (drawing) {
         Btn(stringResource(R.string.screen_clear), Modifier.weight(1f), kind = BtnKind.Secondary, enabled = strokes.isNotEmpty()) { strokes.clear() }
-        Btn(stringResource(R.string.screen_save_use), Modifier.weight(1f), kind = BtnKind.Accent, enabled = strokes.isNotEmpty()) { onUse(saveSignature(strokes.toList(), pen)) }
+        Btn(stringResource(R.string.screen_save_use), Modifier.weight(1f), kind = BtnKind.Accent, enabled = strokes.isNotEmpty()) { onUse(runCatching { saveSignature(strokes.toList(), pen) }.getOrNull()) }
       } else {
         Btn(stringResource(R.string.screen_draw_new), Modifier.weight(1f), kind = BtnKind.Secondary) { drawing = true }
         Btn(stringResource(R.string.screen_use_it), Modifier.weight(1f), kind = BtnKind.Accent) { saved?.let(onUse) }

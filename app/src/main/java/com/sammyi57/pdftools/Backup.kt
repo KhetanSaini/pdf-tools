@@ -26,6 +26,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
 // Two-way Google Drive sync for the app's saved PDFs, run whenever a file changes.
 // Everything saved on the phone goes up to a "PDF Tools" folder in the user's Drive (files plus one level of folders),
@@ -60,6 +63,49 @@ data class DriveListing(val folders: List<String>, val files: List<DriveFile>)
 
 private class DriveError(val status: Int, body: String) : Exception("Google Drive error $status: ${body.take(200)}")
 
+/** Drive's modifiedTime ("2026-01-31T12:00:00.000Z") in milliseconds, 0 when unreadable. java.time needs Android 8. */
+fun driveTime(iso: String): Long = try {
+  SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.parse(iso)?.time ?: 0L
+} catch (_: Exception) {
+  0L
+}
+
+data class DriveName(val id: String, val folder: String, val name: String) // folder as named on the phone, "" at the top
+
+/**
+ * Where each Drive PDF belongs on the phone, by file id: "name.pdf" or "Folder/name.pdf". Drive allows several files
+ * with one name; the one already `linked` (phone path -> file id) under it keeps it, and the others get " (2)" and so on.
+ * A renamed file also gets a number while its new name belongs to another file in `onPhone`.
+ */
+fun phonePaths(files: List<DriveName>, linked: Map<String, String>, onPhone: Set<String>): Map<String, String> {
+  val inDrive = files.mapTo(HashSet()) { it.id }
+  val links = linked.entries.groupBy({ it.value }, { it.key })
+  val plain = { f: DriveName -> (if (f.folder.isEmpty()) "" else "${f.folder}/") + phoneName(f.name) }
+  val names = files.mapTo(HashSet(), plain)
+  val linkOf = { f: DriveName -> links[f.id]?.let { l -> l.find { it == plain(f) } ?: l.find { it in onPhone } ?: l.first() } }
+  val out = LinkedHashMap<String, String>()
+  val taken = HashSet<String>()
+  // Files in their place first, then renamed ones, then new ones.
+  for (f in files.sortedBy { f -> when (linkOf(f)) { plain(f) -> 0; null -> 2; else -> 1 } }) {
+    val want = plain(f)
+    val was = linkOf(f)
+    val leaving = linked[want]?.let { it in inDrive } == true // the phone file there was itself renamed in Drive
+    val blocked = was != null && was != want && was in onPhone && want in onPhone && !leaving
+    val rel = if (want !in taken && !blocked) want else {
+      val dir = want.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+      val ext = want.takeLast(4)
+      val base = "$dir${fitName(want.substring(dir.length).dropLast(4), "pdf")} ("
+      val numbered = was != null && was !in taken && was.startsWith(base) && was.endsWith(")$ext") &&
+        was.length > base.length + 1 + ext.length && was.substring(base.length, was.length - 1 - ext.length).all { it.isDigit() }
+      if (numbered) was!!
+      else generateSequence(2) { it + 1 }.map { "$base$it)$ext" }.first { it !in taken && it !in names && it !in onPhone && it !in linked }
+    }
+    taken.add(rel)
+    out[f.id] = rel
+  }
+  return out
+}
+
 object Backup {
   private val file get() = File(appContext.filesDir, "drive-backup.json")
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -81,7 +127,12 @@ object Backup {
   fun update(fn: (BackupState) -> BackupState) {
     val next = fn(state)
     state = next
-    try { file.writeText(json.encodeToString(next)) } catch (_: Exception) {}
+    // Written aside, then swapped in: a half-written file would read as "sync is off" and lose what was synced.
+    try {
+      val tmp = File(file.path + ".tmp")
+      tmp.writeText(json.encodeToString(next))
+      replaceFile(tmp, file)
+    } catch (_: Exception) {}
   }
 
   // ── Drive API ───────────────────────────────────────────────────────────
@@ -151,6 +202,47 @@ object Backup {
     return out
   }
 
+  private class Tree(val folders: LinkedHashMap<String, String>, val files: List<DriveName>, val items: Map<String, Pair<Item, String>>) {
+    fun byPath(entries: Map<String, Synced>, onPhone: Set<String>): LinkedHashMap<String, Remote> {
+      val out = LinkedHashMap<String, Remote>()
+      for ((id, rel) in phonePaths(files, entries.mapValues { it.value.id }, onPhone)) {
+        val (item, parent) = items.getValue(id)
+        out[rel] = Remote(id, item.size, item.md5, item.modified, parent)
+      }
+      return out
+    }
+  }
+
+  // Everything in the synced folder: its folders (name on the phone -> id), and the PDFs in it and in them, each with the
+  // folder id it's in. Two folders with one name count as one folder; `known` ids win the name.
+  private fun readTree(token: String, rootId: String, known: Map<String, String>): Tree {
+    val folders = LinkedHashMap<String, String>()
+    val files = ArrayList<DriveName>()
+    val items = HashMap<String, Pair<Item, String>>()
+    fun add(item: Item, folder: String, parent: String) {
+      if (item.mime == FOLDER_MIME || !isPdf(item.name)) return
+      files.add(DriveName(item.id, folder, item.name))
+      items[item.id] = item to parent
+    }
+    val top = listChildren(token, rootId)
+    top.forEach { add(it, "", rootId) }
+    for (f in top) {
+      if (f.mime != FOLDER_MIME) continue
+      val name = phoneName(f.name)
+      if (name !in folders || known[name] == f.id) folders[name] = f.id
+      listChildren(token, f.id).forEach { add(it, name, f.id) }
+    }
+    return Tree(folders, files, items)
+  }
+
+  // Not in the synced folder any more, but moved elsewhere in Drive rather than deleted?
+  private fun existsInDrive(token: String, id: String): Boolean = try {
+    !call(token, "$API/files/$id?fields=id,trashed").optBoolean("trashed")
+  } catch (e: DriveError) {
+    if (e.status != 404) throw e
+    false
+  }
+
   private fun ensureRoot(token: String, known: String?): String {
     if (known != null) {
       try {
@@ -181,22 +273,26 @@ object Backup {
   private suspend fun uploadToDrive(token: String, f: File, name: String, parent: String, existing: String? = null, mime: String = "application/pdf"): Pair<String, String> {
     val id = existing ?: call(token, "$API/files?fields=id", "POST", JSONObject().put("name", name).put("mimeType", mime).put("parents", org.json.JSONArray().put(parent))).getString("id")
     val meta = retry {
-      val conn = open(token, "$UPLOAD/files/$id?uploadType=media&fields=id,modifiedTime,size", "PATCH")
-      try {
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", mime)
-        conn.setFixedLengthStreamingMode(f.length())
-        conn.outputStream.use { out -> f.inputStream().use { it.copyTo(out, 256 * 1024) } }
-        JSONObject(conn.text())
-      } finally {
-        conn.disconnect()
+      f.inputStream().use { input -> // opened before connecting: for a file that's gone, Drive would get an empty one
+        val conn = open(token, "$UPLOAD/files/$id?uploadType=media&fields=id,modifiedTime,size", "PATCH")
+        try {
+          conn.doOutput = true
+          conn.setRequestProperty("Content-Type", mime)
+          conn.setFixedLengthStreamingMode(input.channel.size())
+          conn.outputStream.use { input.copyTo(it, 256 * 1024) }
+          JSONObject(conn.text())
+        } finally {
+          conn.disconnect()
+        }
       }
     }
     return meta.getString("id") to meta.getString("modifiedTime")
   }
 
   // `modified` (Drive's modifiedTime) becomes the file's date, so Files sorts it by when it was made, not downloaded.
-  private suspend fun downloadFromDrive(token: String, id: String, dest: File, modified: String? = null) {
+  // `mayReplace` is asked once the download is in, just before it goes to `dest`: by default nothing there is replaced.
+  // Returns the file as it was put there, or null if it wasn't.
+  private suspend fun downloadFromDrive(token: String, id: String, dest: File, modified: String, mayReplace: () -> Boolean = { !dest.exists() }): Local? {
     dest.parentFile?.mkdirs()
     val tmp = File(appContext.cacheDir, "drive-$id-${System.nanoTime()}.part") // per download: two of one file can't share it
     try {
@@ -209,15 +305,15 @@ object Backup {
           conn.disconnect()
         }
       }
-      if (dest.exists()) dest.delete() // only replaced once the download fully succeeded
-      if (!tmp.renameTo(dest)) tmp.copyTo(dest, true)
-      modified?.let { dest.setLastModified(parseTime(it)) }
+      driveTime(modified).let { if (it > 0) tmp.setLastModified(it) }
+      val got = Local(dest, tmp.length(), tmp.lastModified()) // noted before the user can change it
+      if (!mayReplace()) return null
+      replaceFile(tmp, dest)
+      return got
     } finally {
       tmp.delete() // a failed download leaves no partial file behind
     }
   }
-
-  private fun parseTime(iso: String): Long = try { java.time.Instant.parse(iso).toEpochMilli() } catch (_: Exception) { 0L }
 
   /** Sync and Drive errors in words people can act on, instead of raw exceptions or API bodies. */
   fun describe(e: Throwable): String = when {
@@ -230,7 +326,10 @@ object Backup {
 
   // ── Local side ──────────────────────────────────────────────────────────
 
-  private class Local(val file: File, val size: Long, val modified: Long)
+  private class Local(val file: File, val size: Long, val modified: Long) {
+    /** Still the file sync looked at, not deleted or edited since: checked right before replacing or deleting it. */
+    fun untouched() = file.isFile && file.length() == size && file.lastModified() == modified
+  }
 
   private fun isPdf(name: String) = name.lowercase().endsWith(".pdf")
   private fun splitRel(rel: String): Pair<String, String> = rel.indexOf('/').let { if (it < 0) "" to rel else rel.substring(0, it) to rel.substring(it + 1) }
@@ -240,12 +339,14 @@ object Backup {
   private fun scanLocal(): Pair<MutableMap<String, Local>, Set<String>> {
     val files = HashMap<String, Local>()
     val folders = HashSet<String>()
-    for (item in rootFolder().listFiles() ?: emptyArray()) {
+    // An unreadable folder must not look like an empty one, or its files would be deleted in Drive.
+    val list = { dir: File -> dir.listFiles() ?: throw IOException("Can't read ${dir.name}") }
+    for (item in list(rootFolder())) {
       if (item.isFile) {
         if (isPdf(item.name)) files[item.name] = Local(item, item.length(), item.lastModified())
-      } else {
+      } else if (item.isDirectory) {
         folders.add(item.name)
-        for (f in item.listFiles() ?: emptyArray()) if (f.isFile && isPdf(f.name)) files["${item.name}/${f.name}"] = Local(f, f.length(), f.lastModified())
+        for (f in list(item)) if (f.isFile && isPdf(f.name)) files["${item.name}/${f.name}"] = Local(f, f.length(), f.lastModified())
       }
     }
     return files to folders
@@ -255,7 +356,7 @@ object Backup {
 
   private var running: Deferred<Unit>? = null
 
-  // Files downloaded from Files → Google Drive while a sync may be running. That sync listed the phone before they
+  // Files downloaded from Files → Google Drive while a sync may be running. Changed only together with the state. That sync listed the phone before they
   // arrived, so it links them as they are and leaves them alone, instead of the download waiting for it to finish.
   // Typed as a Kotlin Map so `in` checks keys (ConcurrentHashMap.contains looks at values).
   private val justDownloaded: MutableMap<String, Synced> = java.util.concurrent.ConcurrentHashMap()
@@ -340,25 +441,17 @@ object Backup {
           driveOnly[rel] = true
           entries.remove(rel)
         }
+        cleared.clear() // the saved state is without them from here: one that shows up again is a new mark
         x.copy(entries = entries.toMap(), folders = syncedFolders.toMap(), driveOnly = driveOnly.toMap())
       }
     }
     val stillMine = { state.email == email }
 
     // Drive: files at the top level, folders, and the files inside each folder.
-    val remote = LinkedHashMap<String, Remote>()
-    val remoteFolders = LinkedHashMap<String, String>()
-    for (item in listChildren(token, rootId)) {
-      if (item.mime == FOLDER_MIME) remoteFolders.putIfAbsent(item.name, item.id)
-      else if (isPdf(item.name) && item.name !in remote) remote[item.name] = Remote(item.id, item.size, item.md5, item.modified, rootId)
-    }
-    for ((folder, id) in remoteFolders.toList()) {
-      for (item in listChildren(token, id)) {
-        val rel = "$folder/${item.name}"
-        if (item.mime != FOLDER_MIME && isPdf(item.name) && rel !in remote) remote[rel] = Remote(item.id, item.size, item.md5, item.modified, id)
-      }
-    }
+    val tree = readTree(token, rootId, syncedFolders)
+    val remoteFolders = tree.folders
     val (localFiles, localFolders) = scanLocal()
+    val remote = tree.byPath(entries, localFiles.keys)
 
     // Folders: a new one on the phone is made in Drive too; one only in Drive stays there, and appears on the phone
     // when a file in it is downloaded. A folder deleted on one side goes once it's empty on the other.
@@ -379,28 +472,38 @@ object Backup {
       val folder = splitRel(rel).first
       if (folder.isEmpty()) rootId else remoteFolders[folder] ?: createFolderInDrive(token, rootId, folder).also { remoteFolders[folder] = it; syncedFolders[folder] = it }
     }
-    val record = { rel: String, id: String, driveModified: String, f: File ->
-      entries[rel] = Synced(id, driveModified, f.lastModified(), f.length())
+    // `l` is the file as it was before the transfer: an edit made during it then still counts as a change next time.
+    val record = { rel: String, id: String, driveModified: String, l: Local ->
+      entries[rel] = Synced(id, driveModified, l.modified, l.size)
       val prev = remote[rel] // kept current, so the listing this run leaves behind matches Drive
-      remote[rel] = Remote(id, f.length(), prev?.md5, driveModified, prev?.parent ?: "")
+      remote[rel] = Remote(id, l.size, prev?.md5, driveModified, prev?.parent ?: "")
       save()
     }
     val localChanged = { rel: String -> localFiles.getValue(rel).let { it.modified != entries.getValue(rel).localModified || it.size != entries.getValue(rel).size } }
 
-    // Renames and moves in Drive: a known file id now sits under a different name or folder.
+    // Renames and moves in Drive: a known file id now sits under a different name or folder. Repeated while files move, as
+    // one may be waiting for another to leave its new name.
     val remoteById = remote.entries.associate { (rel, r) -> r.id to rel }
-    for ((rel, e) in entries.toMap()) {
-      val now = remoteById[e.id]
-      if (now == null || now == rel || rel in remote || now in localFiles || rel !in localFiles || localChanged(rel)) continue
-      val src = localFiles.getValue(rel).file
-      val dest = localFile(now)
-      dest.parentFile?.mkdirs()
-      src.renameTo(dest)
-      localFiles.remove(rel)
-      localFiles[now] = Local(dest, dest.length(), dest.lastModified())
-      entries.remove(rel)
-      record(now, e.id, remote.getValue(now).modified, dest)
-    }
+    do {
+      var moved = false
+      for ((rel, e) in entries.toMap()) {
+        val now = remoteById[e.id] ?: continue
+        val l = localFiles[rel] ?: continue
+        if (now == rel || now in localFiles || rel in justDownloaded || now in justDownloaded) continue
+        val dest = localFile(now)
+        dest.parentFile?.mkdirs()
+        if (dest.exists() || !l.file.renameTo(dest)) continue // stays linked under its old name
+        relinkPdf(l.file.path, Saved(dest.name, dest.path, l.size, l.modified))
+        val there = Local(dest, l.size, l.modified)
+        val same = !localChanged(rel) && remote.getValue(now).md5 == md5(dest)
+        localFiles.remove(rel)
+        localFiles[now] = there
+        entries.remove(rel)
+        entries[now] = e // edited too, on either side: compared below like any other file
+        if (same) record(now, e.id, remote.getValue(now).modified, there) else save()
+        moved = true
+      }
+    } while (moved)
 
     // Renames and moves on the phone: a new file with exactly the same content (MD5) as one missing from its old spot
     // is moved in Drive instead of uploading a copy and trashing the original.
@@ -414,87 +517,101 @@ object Backup {
       gone.remove(match)
       val parent = parentFor(rel)
       val oldParent = remote.getValue(oldRel).parent
-      val moved = call(token, "$API/files/${e.id}?fields=id,modifiedTime&addParents=$parent&removeParents=$oldParent", "PATCH", JSONObject().put("name", splitRel(rel).second))
+      val move = if (parent == oldParent) "" else "&addParents=$parent&removeParents=$oldParent"
+      val moved = call(token, "$API/files/${e.id}?fields=id,modifiedTime$move", "PATCH", JSONObject().put("name", splitRel(rel).second))
       remote.remove(oldRel)
       remote[rel] = Remote(e.id, l.size, null, moved.getString("modifiedTime"), parent)
       entries.remove(oldRel)
-      record(rel, e.id, moved.getString("modifiedTime"), l.file)
+      record(rel, e.id, moved.getString("modifiedTime"), l)
     }
 
     // Deletions made in Drive are applied here only if they look deliberate: many files vanishing at once (a trashed
-    // folder, another app cleaning up) pauses deletes on the phone instead of wiping it.
-    val missingInDrive = entries.keys.filter { it !in remote && it in localFiles }
-    val allowDriveDeletes = missingInDrive.size <= maxOf(5, entries.size / 2)
+    // folder, another app cleaning up) pauses deletes on the phone instead of wiping it. A file that's only been moved
+    // out of the synced folder isn't deleted: it stays on the phone.
+    val missingInDrive = entries.filter { (rel, _) -> rel !in remote && rel in localFiles && rel !in justDownloaded }
+    val maxDeletes = maxOf(5, entries.size / 2)
+    val elsewhere = HashSet<String>()
+    var deletes = 0
+    for ((rel, e) in missingInDrive) {
+      if (e.id in remoteById || existsInDrive(token, e.id)) elsewhere.add(rel) else if (++deletes > maxDeletes) break
+    }
+    val allowDriveDeletes = deletes <= maxDeletes
+
+    suspend fun upload(rel: String, l: Local, existing: String? = null) {
+      val (id, mod) = uploadToDrive(token, l.file, splitRel(rel).second, if (existing == null) parentFor(rel) else "", existing)
+      record(rel, id, mod, l)
+    }
+    // Different on both sides: Drive's version is kept on the phone as a copy, then the phone's goes up.
+    suspend fun keepBoth(rel: String, l: Local, r: Remote) {
+      downloadFromDrive(token, r.id, localFile(conflictName(rel, localFiles.keys + remote.keys)), r.modified) ?: return
+      again = true // the copy goes up in the next run
+      upload(rel, l, r.id)
+    }
 
     for (rel in (localFiles.keys + remote.keys + entries.keys + driveOnly.keys).toSet()) {
       if (!stillMine()) return
       if (rel in justDownloaded) continue // arrived after this run looked at the phone: already linked
       val l = localFiles[rel]
       val r = remote[rel]
-      val e = entries[rel]
+      var e = entries[rel]
+      // Moved, deleted or put back since this run looked at the phone: the next run sorts it out.
+      if (if (l != null) !l.file.isFile else localFile(rel).exists()) continue
 
       if (driveOnly[rel] == true) { // deleted from this phone only
-        if (l != null || r == null) { driveOnly.remove(rel); cleared.add(rel) } // back on the phone, or gone from Drive
+        if (l != null || r == null) { driveOnly.remove(rel); cleared.add(rel); save() } // back on the phone, or gone from Drive
         if (l == null) { save(); continue } // still only in Drive: leave it there, don't download
       }
 
+      if (r != null && e != null && r.id != e.id) { // a different Drive file has this name now
+        if (l != null && e.id in remoteById && !localChanged(rel)) { // ours is safe in Drive under a new name: show the new one
+          downloadFromDrive(token, r.id, l.file, r.modified) { l.untouched() }?.let { record(rel, r.id, r.modified, it) }
+          continue
+        }
+        entries.remove(rel)
+        e = null
+      }
+
       when {
+        // An upload cut off before its content arrived left an empty file: there's nothing in it to keep.
+        l != null && r != null && r.size == 0L && l.size > 0 -> upload(rel, l, r.id)
         l != null && r != null && e != null -> {
           val phoneEdit = localChanged(rel)
           val driveEdit = r.modified != e.driveModified
+          val made = driveTime(r.modified)
           when {
-            phoneEdit && driveEdit -> { // edited on both sides: keep both versions
-              downloadFromDrive(token, r.id, localFile(conflictName(rel, localFiles.keys)), r.modified)
-              val (id, mod) = uploadToDrive(token, l.file, splitRel(rel).second, r.parent, r.id)
-              record(rel, id, mod, l.file)
-            }
-            phoneEdit -> {
-              val (id, mod) = uploadToDrive(token, l.file, splitRel(rel).second, r.parent, r.id)
-              record(rel, id, mod, l.file)
-            }
-            driveEdit -> {
-              downloadFromDrive(token, r.id, l.file, r.modified)
-              record(rel, r.id, r.modified, localFile(rel))
-            }
-            parseTime(r.modified) < l.modified - 60_000 -> {
+            phoneEdit && driveEdit -> keepBoth(rel, l, r) // edited on both sides
+            phoneEdit -> upload(rel, l, r.id)
+            driveEdit -> downloadFromDrive(token, r.id, l.file, r.modified) { l.untouched() }?.let { record(rel, r.id, r.modified, it) }
+            made > 0 && made < l.modified - 60_000 && l.untouched() -> {
               // Downloaded before dates were kept, so it's dated when it arrived; Drive's older date is when it was made.
-              l.file.setLastModified(parseTime(r.modified))
-              record(rel, r.id, r.modified, localFile(rel))
+              l.file.setLastModified(made)
+              record(rel, r.id, r.modified, Local(l.file, l.size, l.file.lastModified()))
             }
           }
         }
         l != null && r != null -> { // on both sides but never linked (first sync, or created twice)
-          if (l.size == r.size && (r.md5 == null || r.md5 == md5(l.file))) {
-            record(rel, r.id, r.modified, l.file)
-          } else {
-            downloadFromDrive(token, r.id, localFile(conflictName(rel, localFiles.keys)), r.modified)
-            val (id, mod) = uploadToDrive(token, l.file, splitRel(rel).second, r.parent, r.id)
-            record(rel, id, mod, l.file)
-          }
+          if (l.size == r.size && (r.md5 == null || r.md5 == md5(l.file))) record(rel, r.id, r.modified, l) else keepBoth(rel, l, r)
         }
         l != null && e != null -> { // deleted in Drive
           if (!allowDriveDeletes) continue
-          if (localChanged(rel)) { // but edited here since: re-upload instead of losing the edit
-            val (id, mod) = uploadToDrive(token, l.file, splitRel(rel).second, parentFor(rel))
-            record(rel, id, mod, l.file)
-          } else {
+          if (localChanged(rel)) upload(rel, l) // but edited here since: re-upload instead of losing the edit
+          else if (rel !in elsewhere && l.untouched()) {
             l.file.delete()
             entries.remove(rel)
             save()
           }
         }
-        l != null -> { // new on the phone
-          val (id, mod) = uploadToDrive(token, l.file, splitRel(rel).second, parentFor(rel))
-          record(rel, id, mod, l.file)
-        }
+        l != null -> upload(rel, l) // new on the phone
         r != null && e != null -> { // deleted on the phone
           if (state.driveOnly[rel] == true) { // just deleted "from this phone only": keep the Drive copy
             driveOnly[rel] = true
             entries.remove(rel)
             save()
           } else if (r.modified != e.driveModified) { // but edited in Drive since: bring the new version back
-            downloadFromDrive(token, r.id, localFile(rel), r.modified)
-            record(rel, r.id, r.modified, localFile(rel))
+            downloadFromDrive(token, r.id, localFile(rel), r.modified)?.let { record(rel, r.id, r.modified, it) }
+          } else if (entries.any { (other, x) -> other != rel && x.id == e.id }) { // still on the phone under another name
+            entries.remove(rel)
+            save()
           } else {
             trashInDrive(token, r.id)
             remote.remove(rel)
@@ -514,14 +631,15 @@ object Backup {
     }
 
     // Folders removed on one side, now empty on the other.
+    if (!stillMine()) return
     val (afterFiles, afterFolders) = scanLocal()
     for ((folder, id) in syncedFolders.toMap()) {
       val onPhone = folder in afterFolders
       val inDrive = folder in remoteFolders
       val hasFiles = afterFiles.keys.any { splitRel(it).first == folder }
       if (onPhone && !inDrive && !hasFiles) {
-        File(rootFolder(), folder).deleteRecursively()
-        syncedFolders.remove(folder)
+        // delete() only takes an empty folder: Word docs, JPEGs and ZIPs in it aren't in Drive, so they stay, and so does it.
+        if (File(rootFolder(), folder).delete()) syncedFolders.remove(folder)
       } else if (!onPhone && inDrive && !hasFiles) {
         if ((entries.keys + driveOnly.keys).none { splitRel(it).first == folder }) {
           trashInDrive(token, id)
@@ -532,16 +650,23 @@ object Backup {
         syncedFolders.remove(folder)
       }
     }
-    remember(email, DriveListing(remoteFolders.keys.toList(), remote.map { (rel, r) -> DriveFile(r.id, splitRel(rel).second, splitRel(rel).first, r.size, parseTime(r.modified), r.modified) }))
+    remember(email, listingOf(remoteFolders.keys, remote))
     if (!allowDriveDeletes) {
-      throw UserError(plurals(R.plurals.files_err_missing_in_drive, missingInDrive.size))
+      throw UserError((missingInDrive.size - elsewhere.size).let { plurals(R.plurals.files_err_missing_in_drive, it) })
     }
     save()
   }
 
+  // Under the names they have (or would get) on the phone. Empty files are uploads cut off half way, nothing to show.
+  private fun listingOf(folders: Collection<String>, remote: Map<String, Remote>) = DriveListing(
+    folders.toList(),
+    remote.filter { it.value.size > 0 }.map { (rel, r) -> DriveFile(r.id, splitRel(rel).second, splitRel(rel).first, r.size, driveTime(r.modified), r.modified) },
+  )
+
   // "Report.pdf" -> "Report (Drive copy).pdf", "Report (Drive copy 2).pdf", ...
   private fun conflictName(rel: String, taken: Set<String>): String {
-    val base = rel.replace(Regex("\\.pdf$", RegexOption.IGNORE_CASE), "")
+    val (dir, file) = splitRel(rel)
+    val base = (if (dir.isEmpty()) "" else "$dir/") + fitName(file.replace(Regex("\\.pdf$", RegexOption.IGNORE_CASE), ""), "pdf", 18)
     var i = 1
     while (true) {
       val name = "$base (Drive copy${if (i > 1) " $i" else ""}).pdf"
@@ -600,7 +725,10 @@ object Backup {
   fun keepInDriveOnly(paths: List<String>) = update { x ->
     val entries = x.entries.toMutableMap()
     val driveOnly = x.driveOnly.toMutableMap()
-    for (rel in paths.map(::relOf)) if (entries.remove(rel) != null) driveOnly[rel] = true
+    for (rel in paths.map(::relOf)) if (entries.remove(rel) != null) {
+      driveOnly[rel] = true
+      justDownloaded.remove(rel) // or a running sync would link it again, and the next one delete it in Drive
+    }
     x.copy(entries = entries, driveOnly = driveOnly)
   }
 
@@ -628,13 +756,14 @@ object Backup {
               val rel = relOfDrive(f)
               val dest = localFile(rel)
               if (!dest.exists()) { // one already here (linked, or not yet) is left to sync
-                downloadFromDrive(token, f.id, dest, f.modifiedTime)
-                val link = Synced(f.id, f.modifiedTime, dest.lastModified(), dest.length())
-                update { x ->
-                  if (x.email != email) x
-                  else x.copy(driveOnly = x.driveOnly - rel, entries = x.entries + (rel to link))
+                downloadFromDrive(token, f.id, dest, f.modifiedTime)?.let { got ->
+                  val link = Synced(f.id, f.modifiedTime, got.modified, got.size)
+                  update { x ->
+                    if (x.email != email) return@update x
+                    justDownloaded[rel] = link
+                    x.copy(driveOnly = x.driveOnly - rel, entries = x.entries + (rel to link))
+                  }
                 }
-                justDownloaded[rel] = link
               }
               val n = done.incrementAndGet()
               withContext(Dispatchers.Main) { onProgress(n) }
@@ -658,18 +787,8 @@ object Backup {
     val s = state
     val email = s.email?.takeIf { s.enabled } ?: throw UserError(str(R.string.files_err_sync_off))
     withToken(email) { token ->
-      val rootId = ensureRoot(token, s.folderId)
-      val files = ArrayList<DriveFile>()
-      val folders = ArrayList<String>()
-      for (item in listChildren(token, rootId)) {
-        if (item.mime == FOLDER_MIME) {
-          folders.add(item.name)
-          for (f in listChildren(token, item.id)) if (f.mime != FOLDER_MIME && isPdf(f.name)) files.add(DriveFile(f.id, f.name, item.name, f.size, parseTime(f.modified), f.modified))
-        } else if (isPdf(item.name)) {
-          files.add(DriveFile(item.id, item.name, "", item.size, parseTime(item.modified), item.modified))
-        }
-      }
-      remember(email, DriveListing(folders, files))
+      val tree = readTree(token, ensureRoot(token, s.folderId), s.folders)
+      remember(email, listingOf(tree.folders.keys, tree.byPath(state.entries, scanLocal().first.keys)))
       listing!!.second
     }
   }
@@ -686,18 +805,20 @@ object Backup {
     val email = state.email?.takeIf { state.enabled } ?: throw UserError(str(R.string.files_err_sync_off))
     withToken(email) { token ->
       // Under its id, so same-named files from different folders don't overwrite each other.
-      val dest = File(appContext.cacheDir, "drive/${f.id}/${cleanName(f.name)}")
+      val dest = File(appContext.cacheDir, "drive/${f.id}/${phoneName(cleanName(f.name))}")
       // Fetched again when Drive has a newer version, even one of the same size: the copy carries Drive's date.
       val stale = !dest.exists() || dest.length() != f.size || kotlin.math.abs(dest.lastModified() - f.modified) > 1000
-      if (stale) downloadFromDrive(token, f.id, dest, f.modifiedTime)
+      if (stale) downloadFromDrive(token, f.id, dest, f.modifiedTime) { true }
       Picked(f.name, dest.path, dest.length())
     }
   }
 
-  private fun driveFolders(token: String, root: String) = listChildren(token, root).filter { it.mime == FOLDER_MIME }.associate { it.name to it.id }
+  // By their name on the phone; Drive can have several with one name, which the app shows as one.
+  private fun driveFolders(token: String, root: String): Map<String, List<String>> =
+    listChildren(token, root).filter { it.mime == FOLDER_MIME }.groupBy({ phoneName(it.name) }, { it.id })
 
-  // The phone copy of a Drive folder; null for a Drive name that can't be one ("..", or with a slash).
-  private fun phoneFolder(name: String) = name.takeIf { it.isNotBlank() && it != "." && it != ".." && cleanName(it) == it }?.let { File(rootFolder(), it) }
+  // The phone copy of a Drive folder; null for a name that can't be one ("..", or with a slash).
+  private fun phoneFolder(name: String) = name.takeIf { phoneName(it) == it }?.let { File(rootFolder(), it) }
 
   // Folder renames and deletes from Files → Google Drive change both sides and the sync records in one go, so the next
   // sync has nothing to guess (and a big deleted folder doesn't trip its "many files vanished" safety stop).
@@ -705,18 +826,21 @@ object Backup {
   suspend fun renameFolder(old: String, typed: String) = withContext(Dispatchers.IO) {
     val s = state
     val email = s.email?.takeIf { s.enabled } ?: throw UserError(str(R.string.files_err_sync_off))
-    val name = cleanName(typed)
+    val name = fitName(cleanName(typed), "")
     if (name.isEmpty() || name == old) return@withContext
     val target = phoneFolder(name) ?: throw UserError(str(R.string.files_err_bad_folder_name))
     withToken(email) { token ->
       val folders = driveFolders(token, ensureRoot(token, s.folderId))
       if (name in folders || target.exists()) throw UserError(str(R.string.files_err_folder_exists, name))
-      val id = folders[old] ?: throw UserError(str(R.string.files_err_folder_gone))
-      call(token, "$API/files/$id", "PATCH", JSONObject().put("name", name))
+      val ids = folders[old] ?: throw UserError(str(R.string.files_err_folder_gone))
+      for (id in ids) call(token, "$API/files/$id", "PATCH", JSONObject().put("name", name))
     }
-    phoneFolder(old)?.takeIf { it.exists() && it.renameTo(target) }?.let { relinkFolder(it.path, target.path) }
+    val here = phoneFolder(old)?.takeIf { it.exists() }
+    val moved = here == null || here.renameTo(target)
+    if (here != null && moved) relinkFolder(here.path, target.path)
     val move = { rel: String -> splitRel(rel).let { (dir, file) -> if (dir == old) "$name/$file" else rel } }
-    update { x -> if (x.email != email) x else x.copy(entries = x.entries.mapKeys { move(it.key) }, driveOnly = x.driveOnly.mapKeys { move(it.key) }, folders = x.folders.mapKeys { if (it.key == old) name else it.key }) }
+    // Not renamed here: the records keep the old name, or its files would look deleted from the phone. Sync moves them.
+    update { x -> if (x.email != email || !moved) x else x.copy(entries = x.entries.mapKeys { move(it.key) }, driveOnly = x.driveOnly.mapKeys { move(it.key) }, folders = x.folders.mapKeys { if (it.key == old) name else it.key }) }
     listing?.let { (e, d) -> remember(e, DriveListing(d.folders.map { if (it == old) name else it }, d.files.map { if (it.folder == old) it.copy(folder = name) else it })) }
     withContext(Dispatchers.Main) { Store.refreshOnly() }
   }
@@ -735,7 +859,7 @@ object Backup {
   suspend fun deleteFolder(name: String) = withContext(Dispatchers.IO) {
     val s = state
     val email = s.email?.takeIf { s.enabled } ?: throw UserError(str(R.string.files_err_sync_off))
-    withToken(email) { token -> driveFolders(token, ensureRoot(token, s.folderId))[name]?.let { trashInDrive(token, it) } }
+    withToken(email) { token -> driveFolders(token, ensureRoot(token, s.folderId))[name]?.forEach { trashInDrive(token, it) } }
     phoneFolder(name)?.deleteRecursively()
     val inside = { rel: String -> splitRel(rel).first == name }
     update { x -> if (x.email != email) x else x.copy(entries = x.entries.filterKeys { !inside(it) }, driveOnly = x.driveOnly.filterKeys { !inside(it) }, folders = x.folders - name) }

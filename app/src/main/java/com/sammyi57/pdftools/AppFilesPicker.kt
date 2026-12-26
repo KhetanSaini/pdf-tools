@@ -40,7 +40,7 @@ private const val DRIVE = "drive:" // Drive files go through the same lists as s
 private data class Entry(val name: String, val path: String, val size: Long, val modified: Long, val folder: String)
 
 @Composable
-fun AppFilesPicker(multi: Boolean, already: List<String>, onClose: () -> Unit, onSelect: (List<Picked>) -> Unit) {
+fun AppFilesPicker(multi: Boolean, already: List<String>, onClose: () -> Unit, onSelect: (picked: List<Picked>, unticked: Set<String>) -> Unit) {
   val scope = rememberCoroutineScope()
   var onDrive by remember { mutableStateOf(false) }
   var folder by remember { mutableStateOf<String?>(null) } // folder name
@@ -50,6 +50,7 @@ fun AppFilesPicker(multi: Boolean, already: List<String>, onClose: () -> Unit, o
   var problem by remember { mutableStateOf("") }
   val phone = remember { listAllFiles().filter { it.name.lowercase().endsWith(".pdf") } }
   var selected by remember { mutableStateOf(phone.filter { it.path in already }.associate { it.path to Picked(it.name, it.path, it.size) }) }
+  val ticked = remember { selected.keys } // came in with a tick, so losing it takes the file out of the tool
   val root = remember { rootFolder().path }
 
   val all: List<Entry> = if (onDrive) (drive?.files ?: emptyList()).map { Entry(it.name, DRIVE + it.id, it.size, it.modified, it.folder) }
@@ -57,16 +58,8 @@ fun AppFilesPicker(multi: Boolean, already: List<String>, onClose: () -> Unit, o
   val folders: List<Pair<String, Int>> = if (onDrive) (drive?.folders ?: emptyList()).map { n -> n to all.count { it.folder == n } }
   else listFolders().map { f -> f.name to all.count { it.folder == f.name } }
 
-  val needle = query.trim().lowercase()
-  val shown = if (needle.isNotEmpty()) all.filter { it.name.lowercase().contains(needle) } else all.filter { it.folder == (folder ?: "") }
-
-  BackHandler {
-    when {
-      query.isNotEmpty() -> query = ""
-      folder != null -> folder = null
-      else -> onClose()
-    }
-  }
+  val needle = searchKey(query.trim())
+  val shown = if (needle.isNotEmpty()) all.filter { needle in searchKey(it.name) } else all.filter { it.folder == (folder ?: "") }
 
   val showSource = { toDrive: Boolean ->
     onDrive = toDrive
@@ -93,7 +86,7 @@ fun AppFilesPicker(multi: Boolean, already: List<String>, onClose: () -> Unit, o
           out.add(Backup.fetch(f))
         }
         busy = ""
-        onSelect(out)
+        onSelect(out, if (multi) ticked - selected.keys else emptySet())
         onClose()
       } catch (e: Exception) {
         problem = Backup.describe(e)
@@ -104,6 +97,8 @@ fun AppFilesPicker(multi: Boolean, already: List<String>, onClose: () -> Unit, o
   }
 
   FullSheet(onClose, c.bg) {
+    // In here, not outside: the sheet is a window of its own, and back goes to the window in front.
+    BackHandler(query.isNotEmpty() || folder != null) { if (query.isNotEmpty()) query = "" else folder = null }
     Column(Modifier.fillMaxSize()) {
       Column(Modifier.background(c.surface).statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -211,7 +206,7 @@ fun AppFilesPicker(multi: Boolean, already: List<String>, onClose: () -> Unit, o
             T(if (selected.isNotEmpty()) pluralStringResource(R.plurals.files_n_pdfs_selected, selected.size, selected.size) else stringResource(R.string.files_none_selected), Type.bold)
             if (selected.isNotEmpty()) T(stringResource(R.string.files_clear_all), Type.small, c.accent, Modifier.tap { selected = emptyMap() })
           }
-          Btn(if (selected.isNotEmpty()) stringResource(R.string.files_add_n, selected.size) else stringResource(R.string.files_select_pdfs), enabled = selected.isNotEmpty(), busy = busy.isNotEmpty()) { finish(selected.values.toList()) }
+          Btn(if (selected.isNotEmpty()) stringResource(R.string.files_add_n, selected.size) else stringResource(if (ticked.isEmpty()) R.string.files_select_pdfs else R.string.app_save), enabled = selected.isNotEmpty() || ticked.isNotEmpty(), busy = busy.isNotEmpty()) { finish(selected.values.toList()) }
         }
       } else Spacer(Modifier.navigationBarsPadding())
     }

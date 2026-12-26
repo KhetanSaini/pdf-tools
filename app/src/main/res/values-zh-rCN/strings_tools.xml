@@ -147,7 +147,7 @@
   <string name="tools_opt_center">居中</string>
   <string name="tools_opt_right">右</string>
   <string name="tools_opt_format">格式</string>
-  <string name="tools_opt_page_of_n">第 1 页，共 N 页</string>
+  <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">顺时针旋转</string>
   <string name="tools_opt_mirror">镜像</string>
   <string name="tools_opt_horizontal">水平</string>
