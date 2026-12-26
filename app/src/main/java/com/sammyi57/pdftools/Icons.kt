@@ -4,6 +4,8 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -11,18 +13,24 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 // Material Design Icons, drawn from the same font the Expo app used, so every icon looks exactly as before.
 val Mdi = FontFamily(Font(R.font.mdi))
 
+private val SIDEWAYS = setOf(I.arrowLeft, I.arrowRight, I.chevronLeft, I.chevronRight)
+
 @Composable
 fun Icon(glyph: Int, size: Dp = 22.dp, color: Color = c.ink, modifier: Modifier = Modifier, label: String? = null) {
   val px = size.value
+  // Back and forward point the other way in right-to-left languages.
+  val flip = glyph in SIDEWAYS && LocalLayoutDirection.current == LayoutDirection.Rtl
+  val m = if (flip) modifier.graphicsLayer { scaleX = -1f } else modifier
   BasicText(
     text = String(Character.toChars(glyph)),
-    modifier = if (label != null) modifier.semantics { contentDescription = label } else modifier,
+    modifier = if (label != null) m.semantics { contentDescription = label } else m,
     style = TextStyle(fontFamily = Mdi, fontSize = px.sp, lineHeight = px.sp, color = color, textAlign = TextAlign.Center),
   )
 }

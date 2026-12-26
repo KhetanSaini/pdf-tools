@@ -136,9 +136,19 @@ fun deleteQuietly(path: String?) {
   if (path != null) runCatching { File(pathOf(path)).delete() }
 }
 
-fun saveDoc(doc: ScanDoc) {
-  runCatching { File(dirOf(doc.id), "doc.json").writeText(json.encodeToString(doc.copy(modified = System.currentTimeMillis()))) }
+private val docLock = Any() // one change to the scans folder at a time
+
+/** Written beside doc.json and swapped in, so the app closing half way leaves the previous version readable. */
+fun saveDoc(doc: ScanDoc): Unit = synchronized(docLock) {
+  runCatching {
+    val dir = dirOf(doc.id)
+    val tmp = File(dir, "doc.json.tmp").apply { writeText(json.encodeToString(doc.copy(modified = System.currentTimeMillis()))) }
+    replaceFile(tmp, File(dir, "doc.json"))
+  }
 }
+
+/** Autosave: `latest` is asked only once it's this save's turn, so overlapping saves can't end on an older state. Null writes nothing. */
+fun saveLatest(latest: () -> ScanDoc?): Unit = synchronized(docLock) { latest()?.let(::saveDoc) }
 
 fun loadDoc(id: String): ScanDoc? = try {
   json.decodeFromString<ScanDoc>(File(File(scansRoot(), id), "doc.json").readText())
@@ -147,9 +157,10 @@ fun loadDoc(id: String): ScanDoc? = try {
 }
 
 fun listDocs(): List<ScanDoc> = (scansRoot().listFiles() ?: emptyArray()).filter { it.isDirectory }
-  .mapNotNull { loadDoc(it.name) }.filter { it.pages.isNotEmpty() }.sortedByDescending { it.modified }
+  .mapNotNull { loadDoc(it.name) }.filter { it.pages.isNotEmpty() || it.saved != null } // a saved scan emptied since can still go back to its last save
+  .sortedByDescending { it.modified }
 
-fun deleteDoc(id: String) {
+fun deleteDoc(id: String): Unit = synchronized(docLock) {
   runCatching { File(scansRoot(), id).deleteRecursively() }
 }
 
@@ -183,19 +194,26 @@ suspend fun exportPdf(doc: ScanDoc): ScanDoc = withContext(Dispatchers.IO) {
     layoutScanPage(p.kind, p.size, p.shots.map { it.shownW to it.shownH }).map { s -> s.copy(items = s.items.map { it.copy(img = first + it.img) }) }
   }
   val tmp = buildScanPdf(sheets, images)
-  // An invisible text layer over the words, so the scan can be searched and copied. Best effort: a page OCR can't
-  // read (or any OCR failure) just leaves the PDF as plain pictures.
-  if (ScanPrefs.searchable) runCatching { ocrPdf(tmp.readBytes()) }.getOrNull()?.let { tmp.writeBytes(it) }
-  // Replace the earlier PDF wherever it is now: moves and renames in Files keep `pdf` pointing at it. Only ever that
-  // exact file: if it's gone, the new PDF is saved fresh rather than replacing some other file with the same name.
-  val old = doc.pdf?.let { File(pathOf(it.path)) }?.takeIf { it.isFile }
-  val folder = old?.parent
-  if (old != null) removeFile(old.path)
-  val file = adoptTemp(tmp, doc.name, "pdf", folder)
-  val next = doc.copy(pdf = PdfRef(file.path, file.name), saved = SavedScan(doc.name, doc.pages))
-  saveDoc(next)
-  cleanFiles(next)
-  next
+  try {
+    // An invisible text layer over the words, so the scan can be searched and copied. Best effort: a page OCR can't
+    // read (or any OCR failure) just leaves the PDF as plain pictures.
+    if (ScanPrefs.searchable) runCatching { ocrPdf(tmp.readBytes()) }.getOrNull()?.let { tmp.writeBytes(it) }
+    // Replace the earlier PDF wherever it is now: moves and renames in Files keep `pdf` pointing at it. Only ever that
+    // exact file: if it's gone, the new PDF is saved fresh rather than replacing some other file with the same name.
+    val old = doc.pdf?.let { File(pathOf(it.path)) }?.takeIf { it.isFile }
+    val sameName = old != null && (doc.saved?.name == doc.name || old.name == "${cleanName(doc.name)}.pdf")
+    val ref = if (old != null && sameName) {
+      replaceFile(tmp, old)
+      Store.changed()
+      PdfRef(old.path, old.name)
+    } else adoptTemp(tmp, doc.name, "pdf", old?.parent).let { PdfRef(it.path, it.name) }
+    val next = doc.copy(pdf = ref, saved = SavedScan(doc.name, doc.pages))
+    saveDoc(next)
+    if (old != null && !sameName) removeFile(old.path) // the scan was renamed: its old PDF goes once the new one is in place
+    next
+  } finally {
+    tmp.delete()
+  }
 }
 
 /** After its PDF is renamed in Files: the scan takes the new name, so "Edit scan" still finds it and a re-save keeps it. */
@@ -205,6 +223,11 @@ fun relinkPdf(oldPath: String, pdf: Saved) {
   val clean = doc.saved != null && !doc.isDirty() // a saved scan stays "Saved" rather than turning into "Unsaved changes"
   val next = doc.copy(name = name, pdf = PdfRef(pdf.path, pdf.name))
   saveDoc(if (clean) next.copy(saved = doc.saved!!.copy(name = name)) else next)
+}
+
+/** A new file has taken this path, so a scan still pointing here lost its PDF: re-saving it must not replace the new file. */
+fun unlinkPdf(path: String) {
+  for (doc in listDocs()) if (doc.pdf?.let { pathOf(it.path) } == path) saveDoc(doc.copy(pdf = null))
 }
 
 /** After a folder in Files is renamed: scans whose PDF is inside it follow it there. */
@@ -232,7 +255,7 @@ fun discardChanges(doc: ScanDoc): ScanDoc? {
 }
 
 // Photos and renders stay on disk while anything (current pages or the last save) points at them; this sweeps the rest.
-fun cleanFiles(doc: ScanDoc) {
+fun cleanFiles(doc: ScanDoc): Unit = synchronized(docLock) {
   val keep = HashSet<String>()
   for (p in doc.pages + (doc.saved?.pages ?: emptyList())) for (sh in p.shots) {
     keep.add(File(pathOf(sh.src)).name)

@@ -37,6 +37,7 @@ import java.io.FileOutputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
@@ -196,14 +197,11 @@ fun pageSizes(path: String): List<Pair<Int, Int>> = renderer(path).use { r ->
   (0 until r.pageCount).map { i -> r.openPage(i).use { it.width to it.height } }
 }
 
-/** Each page's /Rotate in degrees, which pageSizes has already applied. */
-fun pageRotations(path: String): List<Int> = PDDocument.load(File(pathOf(path))).use { doc -> doc.pages.map { ((it.rotation % 360) + 360) % 360 } }
-
 /**
  * Redaction that removes, not covers. Every page with boxes is rendered at 216 dpi with the boxes painted black, and
  * that picture becomes the page's only content. Also dropped, since they can hold copies of redacted text: those pages'
- * annotations, the form field tree, and the accessibility tag tree. `boxes`: page index -> [x, y, w, h] fractions of
- * the page as displayed.
+ * annotations, the form field tree, the accessibility tag tree, bookmarks, attached files and scripts. `boxes`:
+ * page index -> [x, y, w, h] fractions of the page as displayed.
  */
 fun redactPdf(bytes: ByteArray, boxes: Map<String, List<Box>>): ByteArray {
   val tmp = File(appContext.cacheDir, "redact-${System.currentTimeMillis()}.pdf").apply { writeBytes(bytes) } // PdfRenderer needs a file
@@ -233,9 +231,7 @@ fun redactPdf(bytes: ByteArray, boxes: Map<String, List<Box>>): ByteArray {
             Triple(p.width.toFloat(), p.height.toFloat(), img)
           }
           val page = doc.getPage(i)
-          for (name in listOf("Annots", "Thumb", "PieceInfo", "Metadata", "StructParents", "B", "AA", "Tabs", "ArtBox", "BleedBox", "TrimBox", "UserUnit", "Group", "VP", "SeparationInfo", "ID", "PZ")) {
-            page.cosObject.removeItem(COSName.getPDFName(name))
-          }
+          for (name in page.cosObject.keySet().toList()) if (name != COSName.TYPE && name != COSName.PARENT) page.cosObject.removeItem(name)
           val box = PDRectangle(w, h) // the picture is already the visible area, rotated as displayed
           page.mediaBox = box
           page.cropBox = box
@@ -247,8 +243,12 @@ fun redactPdf(bytes: ByteArray, boxes: Map<String, List<Box>>): ByteArray {
       }
       if (redacted.isNotEmpty()) {
         val catalog = doc.documentCatalog.cosObject
-        // The document's title, author, subject and keywords (and their XMP copy) can repeat what was redacted.
-        listOf("AcroForm", "StructTreeRoot", "MarkInfo", "Metadata").forEach { catalog.removeItem(COSName.getPDFName(it)) }
+        // The document's title, author, subject and keywords (and their XMP copy) can repeat what was redacted. So can
+        // bookmarks, attached files, scripts and the names of link targets, often a heading's words ("Names", "Dests").
+        listOf(
+          "AcroForm", "StructTreeRoot", "MarkInfo", "Metadata", "Outlines", "Names", "Dests", "OpenAction", "AA", "Threads", "AF", "Collection",
+          "PieceInfo", "Perms", "DSS",
+        ).forEach { catalog.removeItem(COSName.getPDFName(it)) }
         doc.documentInformation = PDDocumentInformation()
         // Annotations elsewhere can still point at the removed ones, which would keep them, and their text, in the file.
         for ((i, page) in doc.pages.withIndex()) {
@@ -288,7 +288,7 @@ fun pdfToJpeg(path: String): File = renderer(path).use { r ->
     ZipOutputStream(sink).use { zip ->
       zip.setLevel(Deflater.NO_COMPRESSION) // JPEGs don't shrink any further
       for (i in 0 until n) {
-        zip.putNextEntry(ZipEntry("page-%03d.jpg".format(i + 1)))
+        zip.putNextEntry(ZipEntry("page-%03d.jpg".format(Locale.ROOT, i + 1)))
         page(i, zip)
         zip.closeEntry()
       }
@@ -455,7 +455,7 @@ fun ocrPdf(bytes: ByteArray): ByteArray {
         }
       }
       if (added > 0) return doc.bytes()
-      if (count > 0 && searchable == count) fail(str(R.string.tools_err_ocr_has_text))
+      if (count > 0 && searchable == count) throw AlreadySearchable(str(R.string.tools_err_ocr_has_text))
       fail(str(R.string.tools_err_ocr_none))
     }
   } finally {

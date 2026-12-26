@@ -36,6 +36,8 @@ import androidx.pdf.compose.PdfViewerState
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
+import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDColor
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationMarkup
@@ -142,10 +144,16 @@ fun MarkupBar(hasSelection: Boolean, pen: Boolean, color: Int, onMark: (MarkKind
   }
 }
 
-/** Writes the marks into the PDF as annotations, with appearances, so they show in any viewer. */
+/**
+ * Writes the marks into the PDF as annotations, with appearances, so they show in any viewer. A file that needed a
+ * password still needs it afterwards; one locked only against editing, which opens without, comes out unlocked.
+ */
 fun writeMarks(src: File, password: String?, marks: List<Mark>, out: File) {
   PDDocument.load(src, password ?: "").use { doc ->
-    doc.isAllSecurityToBeRemoved = doc.isEncrypted // the copy is saved unlocked, as every tool here does
+    if (doc.isEncrypted) {
+      if (password.isNullOrEmpty()) doc.isAllSecurityToBeRemoved = true
+      else doc.protect(StandardProtectionPolicy(password, password, AccessPermission()).apply { encryptionKeyLength = 256 })
+    }
     for (m in marks) {
       val page = doc.getPage(m.page)
       val box = page.cropBox

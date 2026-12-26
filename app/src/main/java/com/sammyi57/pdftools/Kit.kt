@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -115,6 +116,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.round
 import androidx.compose.ui.window.Dialog
@@ -318,7 +320,7 @@ fun GroupLabel(label: String, action: String? = null, onAction: (() -> Unit)? = 
     horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom,
   ) {
     // A small spaced-out caption, so section names read as labels rather than headings. `caps` off for emails.
-    T(if (caps) label.uppercase() else label, if (caps) Type.caption else Type.label, c.sub, Modifier.weight(1f, fill = false))
+    T(if (caps) label.uppercase(Locale.getDefault()) else label, if (caps) Type.caption else Type.label, c.sub, Modifier.weight(1f, fill = false))
     if (action != null) {
       T(action, Type.med, c.accent, Modifier.tap(enabled = onAction != null, scaleTo = 0.94f) { onAction?.invoke() })
     }
@@ -885,7 +887,7 @@ fun <T> Reorderable(
             Modifier
               .zIndex(if (dragged) 1f else 0f)
               .animatePlacement(!dragged)
-              .offset { if (dragged) state.delta.round() else IntOffset.Zero }
+              .absoluteOffset { if (dragged) state.delta.round() else IntOffset.Zero } // follows the finger in right-to-left languages too
               // where the lifted item is on screen, for scrolling when it's held near an edge
               .onGloballyPositioned { co -> if (dragged) state.pointerY = co.boundsInWindow().center.y }
               .graphicsLayer { scaleX = lift; scaleY = lift; shadowElevation = if (dragged) 18f else 0f }
@@ -906,7 +908,7 @@ fun <T> Reorderable(
       rows.forEachIndexed { r, row ->
         row.forEachIndexed { col, p ->
           val i = r * columns + col
-          val x = col * (cell + gapPx)
+          val x = (if (layoutDirection == LayoutDirection.Rtl) columns - 1 - col else col) * (cell + gapPx)
           state.order.getOrNull(i)?.let { item -> state.slots[keyOf(item)] = Rect(x.toFloat(), y.toFloat(), (x + p.width).toFloat(), (y + p.height).toFloat()) }
           p.place(x, y)
         }
@@ -923,12 +925,12 @@ fun Modifier.animatePlacement(enabled: Boolean = true): Modifier = composed {
   val anim = remember { mutableStateOf<Animatable<IntOffset, *>?>(null) }
   this
     .onPlaced { target = it.positionInParent().round() }
-    .offset {
-      val t = target ?: return@offset IntOffset.Zero
+    .absoluteOffset {
+      val t = target ?: return@absoluteOffset IntOffset.Zero
       val a = anim.value ?: Animatable(t, IntOffset.VectorConverter).also { anim.value = it }
       if (!enabled) {
         if (a.targetValue != t || a.value != t) scope.launch { a.snapTo(t) }
-        return@offset IntOffset.Zero
+        return@absoluteOffset IntOffset.Zero
       }
       if (a.targetValue != t) scope.launch { a.animateTo(t, spring(0.8f, Spring.StiffnessMediumLow)) }
       a.value - t

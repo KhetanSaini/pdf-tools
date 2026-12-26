@@ -147,7 +147,7 @@
   <string name="tools_opt_center">中央</string>
   <string name="tools_opt_right">右</string>
   <string name="tools_opt_format">形式</string>
-  <string name="tools_opt_page_of_n">1 / N ページ</string>
+  <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">時計回りに回転</string>
   <string name="tools_opt_mirror">反転</string>
   <string name="tools_opt_horizontal">左右</string>

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 9 to 11, which can tell a phone-to-phone move from a cloud backup: documents only go with the move. The Drive
+     sync state never does (see data_extraction_rules.xml). -->
+<full-backup-content>
+  <include domain="file" path="theme.txt" />
+  <include domain="file" path="language.txt" />
+  <include domain="file" path="pinned-tools.txt" />
+  <include domain="file" path="star.txt" />
+  <include domain="file" path="consent.json" />
+  <include domain="file" path="PDF Tools" requireFlags="deviceToDeviceTransfer" />
+  <include domain="file" path="scans" requireFlags="deviceToDeviceTransfer" />
+  <include domain="file" path="scan-ocr.txt" requireFlags="deviceToDeviceTransfer" />
+  <include domain="file" path="signature" requireFlags="deviceToDeviceTransfer" />
+  <include domain="file" path="sign-images" requireFlags="deviceToDeviceTransfer" />
+  <include domain="file" path="tool-draft.json" requireFlags="deviceToDeviceTransfer" />
+</full-backup-content>

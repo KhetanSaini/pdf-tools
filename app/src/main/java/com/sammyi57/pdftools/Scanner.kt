@@ -48,7 +48,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,6 +61,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
@@ -68,13 +71,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+
+private val renderSlots = Semaphore(2) // a full-size photo takes well over 100 MB while it renders
 
 // The scanner flow: capture <-> review for one scan document. Opened fresh from Scan, or with an id to keep editing.
 // Every change is written to disk as it happens, so a scan survives the app closing; leaving asks Save / Keep / Discard.
@@ -98,9 +108,9 @@ fun Scanner(id: String?) {
   LaunchedEffect(Unit) { if (id != null) withContext(Dispatchers.IO) { cleanFiles(doc) } } // leftovers from a session that ended unsaved
   LaunchedEffect(doc) {
     // Autosave every change. Once on disk, keep saving even at 0 pages, or deleted pages would come back after a restart.
+    // Not once the scanner is left: a render landing while it slides away must not bring a discarded scan back.
     if (doc.pages.isEmpty() && !persisted.value) return@LaunchedEffect
-    val d = doc
-    withContext(Dispatchers.IO) { saveDoc(d) }
+    withContext(Dispatchers.IO) { saveLatest { doc.takeIf { !left.value } } }
     persisted.value = true
   }
   LaunchedEffect(doc) {
@@ -108,10 +118,15 @@ fun Scanner(id: String?) {
     doc.pages.forEach { p ->
       p.shots.forEachIndexed { i, sh ->
         if (sh.rendered) return@forEachIndexed
-        val key = "${p.id}:$i:${sh.rev}"
+        val key = "${sh.src}:${sh.rev}" // the photo, not the page: a retake starts again at rev 1
         if (!rendering.add(key)) return@forEachIndexed
         scope.launch {
-          val r = runCatching { renderShot(doc.id, sh) }.getOrNull()
+          val r = renderSlots.withPermit {
+            val now = doc.pages.find { it.id == p.id }?.shots?.getOrNull(i)
+            if (left.value || now == null || now.src != sh.src || now.rev != sh.rev) { rendering.remove(key); return@launch } // edited again while it waited
+            runCatching { renderShot(doc.id, sh) }.getOrNull()
+          }
+          if (left.value) { deleteQuietly(r?.out); return@launch }
           doc = doc.copy(pages = doc.pages.map { q ->
             if (q.id != p.id) q else q.copy(shots = q.shots.mapIndexed { j, x ->
               when {
@@ -135,14 +150,20 @@ fun Scanner(id: String?) {
     if (capture && doc.pages.isNotEmpty()) { retake = null; capture = false } else leave()
   }
 
-  val save: suspend () -> Unit = {
+  val save: suspend () -> Unit = save@{
+    if (saving) return@save
+    saving = true
     try {
+      snapshotFlow { doc.isRendered }.first { it } // a page still rendering would be saved as it was before its last edit
       val saved = exportPdf(doc)
-      doc = saved
+      doc = doc.copy(pdf = saved.pdf, saved = saved.saved) // only what saving changed, never the pages
+      withContext(Dispatchers.IO) { saveDoc(doc); if (doc.isRendered) cleanFiles(doc) }
       back()
       saved.pdf?.let { openFile(it.path, it.name) }
     } catch (e: Exception) {
       failure = e.message ?: str(R.string.scan_error_generic)
+    } finally {
+      saving = false
     }
   }
 
@@ -167,21 +188,27 @@ fun Scanner(id: String?) {
         )
       }
     }
+    // Nothing can be edited while the PDF is being made: the change would miss it.
+    AnimatedVisibility(saving, enter = fadeIn(), exit = fadeOut()) {
+      Box(Modifier.fillMaxSize().background(ScanUi.scrim).pointerInput(Unit) { }, contentAlignment = Alignment.Center) { Spinner(ScanUi.accent) }
+    }
+    BackHandler(saving) { }
   }
 
   if (recentOpen) RecentScans({ recentOpen = false }) { picked -> doc = picked; capture = false; recentOpen = false; draft = null }
 
   if (asking) {
     AppDialog(
-      { asking = false }, if (doc.saved != null) stringResource(R.string.scan_save_changes_title) else stringResource(R.string.scan_save_scan_title),
+      { if (!saving) asking = false }, if (doc.saved != null) stringResource(R.string.scan_save_changes_title) else stringResource(R.string.scan_save_scan_title),
       if (doc.saved != null) stringResource(R.string.scan_edited_after_save) else pluralStringResource(R.plurals.scan_pages_unsaved, doc.pages.size, doc.pages.size),
     ) {
       Column(Modifier.padding(top = 18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (doc.pages.isNotEmpty()) Btn(if (doc.saved != null) stringResource(R.string.scan_update_pdf) else stringResource(R.string.scan_save_pdf), Modifier.fillMaxWidth(), I.filePdfBox, busy = saving) {
-          scope.launch { saving = true; save(); saving = false; asking = false }
+          scope.launch { save(); asking = false }
         }
-        Btn(stringResource(R.string.scan_keep_draft), Modifier.fillMaxWidth(), I.contentSaveOutline, BtnKind.Secondary) { saveDoc(doc); asking = false; back() }
-        Btn(if (doc.saved != null) stringResource(R.string.scan_discard_changes) else stringResource(R.string.scan_discard_scan), Modifier.fillMaxWidth(), I.deleteOutline, BtnKind.Danger) { discardChanges(doc); asking = false; back() }
+        Btn(stringResource(R.string.scan_keep_draft), Modifier.fillMaxWidth(), I.contentSaveOutline, BtnKind.Secondary, enabled = !saving) { saveDoc(doc); asking = false; back() }
+        // Left first, then discarded: from there on nothing autosaves.
+        Btn(if (doc.saved != null) stringResource(R.string.scan_discard_changes) else stringResource(R.string.scan_discard_scan), Modifier.fillMaxWidth(), I.deleteOutline, BtnKind.Danger, enabled = !saving) { back(); discardChanges(doc); asking = false }
         T(stringResource(R.string.scan_drafts_note), Type.small, c.sub, Modifier.fillMaxWidth(), align = TextAlign.Center)
       }
     }
@@ -240,6 +267,7 @@ private fun Capture(
   var selfie by remember { mutableStateOf(false) } // the front-facing lens instead of the back one
   val hasFrontLens = remember { context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_FRONT) }
   var qr by remember { mutableStateOf("") }
+  val docId by rememberUpdatedState(doc.id) // detection keeps an older `shoot`, which must still file into the open scan
   val flashFx = remember { Animatable(0f) }
   val track = remember { Tracker() }
   val detecting = kind != "whiteboard"
@@ -254,6 +282,11 @@ private fun Capture(
       denied = !granted
     }
   }
+  LifecycleResumeEffect(Unit) { // back from Settings, where it may have been allowed
+    granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    onPauseOrDispose { }
+  }
+  BackHandler(busy) { } // leaving now would drop the photo being taken or the rest of an import
   LaunchedEffect(kind) { // reset the auto-capture tracker when the mode changes
     front = null
     corners = null
@@ -264,7 +297,7 @@ private fun Capture(
   camera.flash = if (selfie) "off" else flash // the back camera's choice comes back when you flip back
 
   val addPhoto: suspend (Photo, String) -> Unit = { photo, as_ ->
-    val shot = withContext(Dispatchers.IO) { makeShot(doc.id, photo, as_) }
+    val shot = withContext(Dispatchers.IO) { makeShot(docId, photo, as_) }
     if (as_ == "id" && front == null) front = shot
     else {
       onAdd(ScanPage(retake?.id ?: uid(), as_, retake?.size ?: "fit", if (as_ == "id" && front != null) listOf(front!!, shot) else listOf(shot)))
@@ -281,7 +314,7 @@ private fun Capture(
       scope.launch {
         launch { flashFx.snapTo(1f); flashFx.animateTo(0f, tween(260)) }
         try {
-          val photo = camera.takePicture()
+          val photo = withTimeout(20_000) { camera.takePicture() } // a camera that never answers can't lock the screen
           track.captured = photo.corners
           addPhoto(photo, kind)
         } catch (_: Exception) {}
@@ -294,7 +327,7 @@ private fun Capture(
   val onDetect = { found0: List<Float>? ->
     val t = track
     val now = System.currentTimeMillis()
-    var found = found0?.takeIf { it.size == 8 }
+    var found = found0?.takeIf { it.size == 8 && kind != "whiteboard" } // a frame still being read when the mode changed
     // Steady outline: ease small movements, and ride out a couple of missed frames before letting go.
     val shownNow = t.shown
     if (found != null && shownNow != null && moved(found, shownNow) < 0.05f) found = found.mapIndexed { i, v -> shownNow[i] * 0.55f + v * 0.45f }
@@ -330,22 +363,28 @@ private fun Capture(
   DisposableEffect(Unit) { onDispose { camera.release() } }
 
   val importPhotos = {
-    scope.launch {
-      val picked = pickImages(retake == null)
-      if (picked.isEmpty()) return@launch
+    if (!track.busy) {
+      track.busy = true // no auto-capture while importing
       busy = true
-      val as_ = if (kind == "id") "card" else kind // one gallery photo can't be both sides
-      var added = 0
-      for (a in picked) {
+      scope.launch {
+        var added = 0
         try {
-          addPhoto(detectPage(a.path), as_) // auto-crop imported photos, like Adobe's import
-          added++
-        } catch (_: Exception) {}
+          for (a in pickImages(retake == null)) {
+            try {
+              // One gallery photo can't be both sides of an ID, unless it's the back of a captured front or part of a retake.
+              val as_ = if (kind == "id" && front == null && retake == null) "card" else kind
+              addPhoto(detectPage(a.path), as_) // auto-crop imported photos, like Adobe's import
+              added++
+            } catch (_: Exception) {}
+          }
+        } catch (_: Exception) {
+        } finally {
+          track.busy = false
+          busy = false
+        }
+        if (added > 0 && retake == null) onReview() // a retake already returned to review
       }
-      busy = false
-      if (added > 0 && retake == null) onReview() // a retake already returned to review
     }
-    Unit
   }
 
   val status = when {
@@ -361,9 +400,9 @@ private fun Capture(
 
   Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
     Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-      Tap(I.close, stringResource(R.string.scan_close), onClick = if (doc.pages.isNotEmpty()) onReview else onClose)
+      Tap(I.close, stringResource(R.string.scan_close)) { if (!busy) { if (doc.pages.isNotEmpty()) onReview() else onClose() } }
       if (retake != null) T(stringResource(R.string.scan_retake_page), Type.bold.copy(fontSize = 16.sp), ScanUi.text, Modifier.weight(1f), align = TextAlign.Center) else Spacer(Modifier.weight(1f))
-      if (retake == null && doc.pages.isEmpty()) Tap(I.history, stringResource(R.string.scan_recent_scans), onClick = onRecent)
+      if (retake == null && doc.pages.isEmpty()) Tap(I.history, stringResource(R.string.scan_recent_scans)) { if (!busy) onRecent() }
       // Flash stays in its place whatever the lens, so nothing shifts when flipping: front lenses have no flash on most
       // phones, so there it's dimmed and off.
       val (next, glyph) = when (flash) { "off" -> "auto" to I.flashOff; "auto" -> "on" to I.flashAuto; else -> "off" to I.flash }
@@ -415,7 +454,8 @@ private fun Capture(
               val fh = fw * 4 / 3
               val ox = (size.width - fw) / 2
               val oy = (size.height - fh) / 2
-              val pts = (0 until 4).map { Offset(ox + cs[it * 2] * fw, oy + cs[it * 2 + 1] * fh) }
+              // The front lens previews as a mirror, but its frames (and photos) aren't mirrored.
+              val pts = (0 until 4).map { Offset(ox + (if (selfie) 1 - cs[it * 2] else cs[it * 2]) * fw, oy + cs[it * 2 + 1] * fh) }
               val path = Path().apply { moveTo(pts[0].x, pts[0].y); pts.drop(1).forEach { lineTo(it.x, it.y) }; close() }
               drawPath(path, ScanUi.accentSoft)
               drawPath(path, ScanUi.accent, style = Stroke(2.5.dp.toPx()))
@@ -482,7 +522,7 @@ private fun Capture(
           val bg by animateColorAsState(if (on) ScanUi.accent else Color.Transparent, label = "modeBg")
           T(
             stringResource(KIND_LABEL.getValue(m)), (if (on) Type.bold else Type.med).copy(fontSize = 15.sp), fg,
-            Modifier.tap(shape = CircleShape, scaleTo = 0.92f, label = stringResource(KIND_LABEL.getValue(m))) { kind = m }
+            Modifier.tap(enabled = !busy, shape = CircleShape, scaleTo = 0.92f, label = stringResource(KIND_LABEL.getValue(m))) { kind = m }
               .background(bg, CircleShape).padding(horizontal = 16.dp, vertical = 8.dp),
             maxLines = 1,
           )
@@ -500,7 +540,7 @@ private fun Capture(
         contentAlignment = Alignment.Center,
       ) { if (busy) Spinner(ScanUi.accent) else Box(Modifier.size(62.dp).background(inner, CircleShape)) }
       val last = doc.pages.takeLast(3)
-      Box(Modifier.size(56.dp, 70.dp).tap(enabled = doc.pages.isNotEmpty(), label = pluralStringResource(R.plurals.scan_review_pages, doc.pages.size, doc.pages.size), onClick = onReview), contentAlignment = Alignment.Center) {
+      Box(Modifier.size(56.dp, 70.dp).tap(enabled = doc.pages.isNotEmpty() && !busy, label = pluralStringResource(R.plurals.scan_review_pages, doc.pages.size, doc.pages.size), onClick = onReview), contentAlignment = Alignment.Center) {
         last.forEachIndexed { i, p ->
           val img = rememberBitmap(p.shots[0].out ?: p.shots[0].src, 200)
           Box(

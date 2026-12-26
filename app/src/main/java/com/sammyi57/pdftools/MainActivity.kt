@@ -16,6 +16,7 @@ import androidx.core.content.IntentCompat
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.coroutines.resume
 
 /** The application context, for storage and engines that run outside any screen. Set before anything draws. */
@@ -37,7 +38,10 @@ class MainActivity : ComponentActivity() {
     preferFastestRefreshRate()
     enableEdgeToEdge()
     registerAsPdfHandler()
-    if (savedInstanceState == null) takeIncoming(intent)
+    if (savedInstanceState == null) {
+      takeIncoming(intent)
+      thread { runCatching { pruneCache() } }
+    }
     setContent { App() }
   }
 
@@ -58,7 +62,7 @@ class MainActivity : ComponentActivity() {
     Incoming.uri = when (intent.action) {
       Intent.ACTION_VIEW -> intent.data
       Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-      else -> null
+      else -> return // the app's icon tapped: a PDF still being copied in carries on
     }
   }
 

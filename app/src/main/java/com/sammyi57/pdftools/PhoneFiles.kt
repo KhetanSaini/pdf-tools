@@ -146,9 +146,9 @@ fun PhoneFiles(query: String) {
     T(stringResource(R.string.files_looking), Type.body, c.sub, Modifier.fillMaxWidth().padding(top = 36.dp), align = TextAlign.Center)
     return
   }
-  val needle = query.trim().lowercase()
+  val needle = searchKey(query.trim())
   val hits = all.filter {
-    (needle.isEmpty() || it.name.lowercase().contains(needle)) && when (filter) {
+    (needle.isEmpty() || needle in searchKey(it.name)) && when (filter) {
       PhoneFilter.All -> true
       PhoneFilter.Recent -> System.currentTimeMillis() - it.modified < 7 * 86_400_000L
       PhoneFilter.Large -> it.size >= 5_000_000L

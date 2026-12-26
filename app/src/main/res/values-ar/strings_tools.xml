@@ -147,7 +147,7 @@
   <string name="tools_opt_center">وسط</string>
   <string name="tools_opt_right">يمين</string>
   <string name="tools_opt_format">التنسيق</string>
-  <string name="tools_opt_page_of_n">الصفحة 1 من N</string>
+  <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">تدوير باتجاه عقارب الساعة بمقدار</string>
   <string name="tools_opt_mirror">انعكاس</string>
   <string name="tools_opt_horizontal">أفقي</string>

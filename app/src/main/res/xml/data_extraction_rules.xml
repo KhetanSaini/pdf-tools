@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+. Older phones use backup_rules.xml: keep the two in step. -->
+<data-extraction-rules>
+  <!-- Google's cloud backup gets the settings listed here and nothing else, so no document ever leaves the phone this way. -->
+  <cloud-backup>
+    <include domain="file" path="theme.txt" />
+    <include domain="file" path="theme_wallpaper" />
+    <include domain="file" path="language.txt" />
+    <include domain="file" path="pinned-tools.txt" />
+    <include domain="file" path="star.txt" />
+    <include domain="file" path="consent.json" />
+  </cloud-backup>
+  <!-- Moving straight to a new phone takes everything but the Drive sync state: with it, a file that didn't make the move
+       would look deleted and go to Drive's Trash. Sync is turned on again there and starts from a fresh compare. -->
+  <device-transfer>
+    <exclude domain="file" path="drive-backup.json" />
+  </device-transfer>
+</data-extraction-rules>

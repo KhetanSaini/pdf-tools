@@ -342,9 +342,19 @@ object AppLanguage {
   // Locale objects, not strings: "in" and "id" are both Indonesian.
   fun same(a: String, b: String) = if (a.isEmpty() || b.isEmpty()) a == b else Locale.forLanguageTag(a) == Locale.forLanguageTag(b)
 
+  // A phone updated to Android 13: the language saved in our file is handed to the system once, unless one is set there.
+  private fun migrate(ctx: Context) {
+    if (Build.VERSION.SDK_INT < 33) return
+    val old = file(ctx).takeIf { it.exists() } ?: return
+    val tag = runCatching { old.readText().trim() }.getOrDefault("")
+    old.delete()
+    val system = ctx.getSystemService(LocaleManager::class.java)
+    if (tag.isNotEmpty() && system.applicationLocales.isEmpty) system.applicationLocales = LocaleList.forLanguageTags(tag)
+  }
+
   /** Before Android 13: the saved language over the phone's. */
   fun wrap(base: Context): Context {
-    if (Build.VERSION.SDK_INT >= 33) return base
+    if (Build.VERSION.SDK_INT >= 33) return base.also(::migrate)
     val tag = runCatching { file(base).readText().trim() }.getOrDefault("")
     val locale = if (tag.isEmpty()) Resources.getSystem().configuration.locales[0] else Locale.forLanguageTag(tag)
     Locale.setDefault(locale) // dates and numbers follow too

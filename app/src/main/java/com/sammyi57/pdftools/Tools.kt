@@ -120,11 +120,22 @@ private fun text(key: String, @StringRes label: Int, def: String, placeholder: A
   OptDef.Text(key, { str(label) }, def, { lbl(placeholder) }, keyboard)
 
 // Number keyboards still offer letters on many phones, and some have no comma or dash, so fields filter what they take.
+// Digits of any script and the local comma or decimal mark stay as typed; asNumber and asRanges read them.
+private val NOT_NUMBER = Regex("[^\\p{Nd}.,٫]")
+
 private fun num(key: String, @StringRes label: Int, def: String, placeholder: String) =
-  OptDef.Text(key, { str(label) }, def, { placeholder }, KeyboardType.Decimal, Regex("[^0-9.]"))
+  OptDef.Text(key, { str(label) }, def, { placeholder }, KeyboardType.Decimal, NOT_NUMBER)
 
 private fun pageList(key: String, @StringRes label: Int, placeholder: Any, visible: ((Opts) -> Boolean)? = null) =
-  OptDef.Text(key, { str(label) }, "", { lbl(placeholder) }, KeyboardType.Text, Regex("[^0-9,\\-\\s]"), visible)
+  OptDef.Text(key, { str(label) }, "", { lbl(placeholder) }, KeyboardType.Text, Regex("[^\\p{Nd},،，、\\-–—－\\s]"), visible)
+
+private fun plainDigits(s: String) = s.map { if (it.isDigit()) '0' + Character.digit(it, 10) else it }.joinToString("")
+
+/** "1,5" and "١٫٥" as "1.5". */
+fun asNumber(s: String) = plainDigits(s).replace(Regex("[,٫]"), ".")
+
+/** "١-٣، ٥" and "1–3，5" as "1-3, 5". */
+fun asRanges(s: String) = plainDigits(s).replace(Regex("[،，、]"), ",").replace(Regex("[–—－]"), "-")
 
 private object O {
   // "level" (or unset, in older drafts and workflow steps) picks a strength; "size" squeezes until it fits a limit.
@@ -133,7 +144,7 @@ private object O {
     "quality", R.string.tools_opt_compression_level,
     listOf("80" to R.string.tools_opt_light, "60" to R.string.tools_opt_balanced, "35" to R.string.tools_opt_strong), "60",
   ) { it.str("mode") != "size" }
-  val target = OptDef.Text("targetMB", { str(R.string.tools_opt_fit_under_mb) }, "2", { "2" }, KeyboardType.Decimal, Regex("[^0-9.]")) { it.str("mode") == "size" }
+  val target = OptDef.Text("targetMB", { str(R.string.tools_opt_fit_under_mb) }, "2", { "2" }, KeyboardType.Decimal, NOT_NUMBER) { it.str("mode") == "size" }
   val wmText = text("text", R.string.tools_opt_watermark_text, "CONFIDENTIAL", "CONFIDENTIAL")
   val wmScale = seg("scale", R.string.tools_opt_size, listOf("0.6" to R.string.tools_opt_small, "1" to R.string.tools_opt_medium, "1.4" to R.string.tools_opt_large), "1")
   val opacity = seg("opacity", R.string.tools_opt_opacity, listOf("0.1" to "10%", "0.2" to "20%", "0.35" to "35%"), "0.2")
@@ -170,7 +181,8 @@ private fun runWorkflow(files: List<Named>, steps: List<WorkflowStep>): List<Out
       continue
     }
     cur = cur.flatMap { f -> // one file at a time keeps memory flat
-      val outs = t.run(listOf(f), opts)
+      // A file that already has text needs no OCR: it goes on to the next step as it is.
+      val outs = try { t.run(listOf(f), opts) } catch (_: AlreadySearchable) { listOf(Output("", f.bytes)) }
       outs.map { Named(if (outs.size > 1) "${f.name}-${it.name}" else f.name, it.bytes) }
     }
   }
@@ -196,7 +208,7 @@ val TOOLS: List<Tool> = listOf(
     "compress", 4, R.string.tools_compress_title, R.string.tools_compress_desc, R.string.tools_compress_cta, R.string.tools_compress_doing,
     Input.Pdf, opts = listOf(O.squeeze, O.quality, O.target),
     run = one("compressed") { b, o ->
-      if (o.str("mode") == "size") compressToSize(b, o.str("targetMB")) else compress(b, o.str("quality").toIntOrNull() ?: 60)
+      if (o.str("mode") == "size") compressToSize(b, asNumber(o.str("targetMB"))) else compress(b, o.str("quality").toIntOrNull() ?: 60)
     },
   ),
   Tool(
@@ -205,7 +217,7 @@ val TOOLS: List<Tool> = listOf(
       seg("mode", R.string.tools_opt_split_into, listOf("every" to R.string.tools_opt_every_page, "ranges" to R.string.tools_opt_custom_ranges), "every"),
       pageList("ranges", R.string.tools_opt_page_ranges, "1-3, 4-6, 7-") { it.str("mode") == "ranges" },
     ),
-    run = many { b, o -> split(b, o.str("mode"), o.str("ranges")) },
+    run = many { b, o -> split(b, o.str("mode"), asRanges(o.str("ranges"))) },
   ),
   Tool(
     "splitText", 1, R.string.tools_split_text_title, R.string.tools_split_text_desc, R.string.tools_split_text_cta, R.string.tools_split_text_doing,
@@ -227,7 +239,7 @@ val TOOLS: List<Tool> = listOf(
   Tool(
     "splitSize", 1, R.string.tools_split_size_title, R.string.tools_split_size_desc, R.string.tools_split_size_cta, R.string.tools_split_size_doing,
     Input.Pdf, opts = listOf(num("maxMB", R.string.tools_opt_max_part_mb, "5", "5")),
-    run = many { b, o -> splitBySize(b, o.str("maxMB")) },
+    run = many { b, o -> splitBySize(b, asNumber(o.str("maxMB"))) },
   ),
   Tool(
     "organize", 2, R.string.tools_organize_title, R.string.tools_organize_desc, R.string.tools_organize_cta, R.string.tools_organize_doing,
@@ -236,7 +248,7 @@ val TOOLS: List<Tool> = listOf(
   Tool(
     "rotate", 2, R.string.tools_rotate_title, R.string.tools_rotate_desc, R.string.tools_rotate_cta, R.string.tools_rotate_doing, Input.Pdf,
     opts = listOf(O.angle, pageList("pages", R.string.tools_opt_pages_blank_all, R.string.tools_opt_pages_hint)),
-    run = one("rotated") { b, o -> rotate(b, o.str("angle").toIntOrNull() ?: 90, o.str("pages")) },
+    run = one("rotated") { b, o -> rotate(b, o.str("angle").toIntOrNull() ?: 90, asRanges(o.str("pages"))) },
   ),
   Tool(
     "flip", 2, R.string.tools_flip_title, R.string.tools_flip_desc, R.string.tools_flip_cta, R.string.tools_flip_doing, Input.Pdf,

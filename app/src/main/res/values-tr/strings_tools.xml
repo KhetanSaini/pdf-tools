@@ -147,7 +147,7 @@
   <string name="tools_opt_center">Orta</string>
   <string name="tools_opt_right">Sağ</string>
   <string name="tools_opt_format">Biçim</string>
-  <string name="tools_opt_page_of_n">Sayfa 1 / N</string>
+  <string name="tools_opt_page_of_n">Page 1 of N</string>
   <string name="tools_opt_rotate_by">Saat yönünde döndür</string>
   <string name="tools_opt_mirror">Ayna</string>
   <string name="tools_opt_horizontal">Yatay</string>

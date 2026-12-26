@@ -54,6 +54,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -191,12 +192,15 @@ private fun Root() {
   }
   // A PDF opened from another app waits behind the terms screen, then opens in the viewer.
   val incoming = Incoming.uri
+  var unreadable by remember { mutableStateOf(false) }
   LaunchedEffect(incoming, agreed) {
     if (incoming == null || !agreed) return@LaunchedEffect
     // Cleared last: it's this effect's key, so clearing it first would cancel the copy half way.
-    importIncoming(incoming)?.let { nav.viewer(it.path, it.name) }
+    val pdf = importIncoming(incoming)
+    if (pdf != null) nav.viewer(pdf.path, pdf.name) else unreadable = true
     Incoming.uri = null
   }
+  LaunchedEffect(agreed) { if (agreed) Updates.check() } // a newer GitHub release puts a dot on Settings
   SharedTransitionLayout(Modifier.fillMaxSize().background(c.bg)) {
     val shared = this
     Box(Modifier.fillMaxSize()) {
@@ -217,14 +221,15 @@ private fun Root() {
           composable<MainRoute> { CompositionLocalProvider(LocalAnim provides this) { MainShell() } }
           composable<ToolRoute> { entry ->
             val r = entry.toRoute<ToolRoute>()
-            CompositionLocalProvider(LocalAnim provides this) { ToolScreen(r.id, r.resume) }
+            CompositionLocalProvider(LocalAnim provides this) { ToolScreen(r.id, r.resume, entry) }
           }
           // The scanner comes up over everything, sliding in from the bottom like a native camera sheet.
           composable<ScanRoute>(
             enterTransition = { slideInVertically(tween(440, easing = Emph)) { it } },
             popExitTransition = { slideOutVertically(tween(340, easing = Emph)) { it } },
           ) { entry -> Scanner(entry.toRoute<ScanRoute>().id.ifEmpty { null }) }
-          composable<ViewerRoute> { entry -> entry.toRoute<ViewerRoute>().let { PdfViewerScreen(it.path, it.name) } }
+          // Keyed: a PDF opened over the viewer keeps the same entry, so only the key makes it load the new one.
+          composable<ViewerRoute> { entry -> entry.toRoute<ViewerRoute>().let { key(it.path) { PdfViewerScreen(it.path, it.name) } } }
         }
       }
       // Over the navigator, never instead of it: the app is already up behind it, so accepting just lifts this away.
@@ -233,6 +238,9 @@ private fun Root() {
         Consent(onAccept = { Terms.accept(); agreed = true })
       }
     }
+  }
+  if (unreadable) AppDialog({ unreadable = false }, stringResource(R.string.screen_err_read)) {
+    Btn(stringResource(R.string.app_close), Modifier.fillMaxWidth().padding(top = 18.dp), kind = BtnKind.Secondary) { unreadable = false }
   }
 }
 
@@ -246,7 +254,6 @@ private fun MainShell() {
   val draftTool = draft?.let { toolById(it.tool) }
   val holder = rememberSaveableStateHolder()
   val haze = rememberHazeState() // the tabs are what the bar blurs as they scroll under it
-  LaunchedEffect(Unit) { Updates.check() } // a newer GitHub release puts a dot on Settings
   Box(Modifier.fillMaxSize().background(c.bg)) {
     CompositionLocalProvider(LocalBottomRoom provides if (draftTool != null) 180.dp else 112.dp) {
       AnimatedContent(

@@ -146,8 +146,9 @@ object DocVision {
   private fun save(rgb: Mat, file: File) {
     val bgr = Mat()
     Imgproc.cvtColor(rgb, bgr, Imgproc.COLOR_RGB2BGR)
-    Imgcodecs.imwrite(file.absolutePath, bgr, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 90))
+    val ok = Imgcodecs.imwrite(file.absolutePath, bgr, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 90))
     bgr.release()
+    if (!ok) throw java.io.IOException("Cannot write $file") // storage full, or the scan was discarded meanwhile
   }
 
   // ── Processing ─────────────────────────────────────────────────────────────
@@ -176,8 +177,7 @@ object DocVision {
     for (s in o.strokes) draw(img, s)
 
     val file = o.dest?.let { File(pathOf(it)) } ?: newFile(File(context.cacheDir, "doc-scans"))
-    file.parentFile?.mkdirs()
-    save(img, file)
+    save(img, file) // never recreates the folder: a render finishing after its scan was discarded must not bring it back
     val result = Processed(
       file.path, img.cols(), img.rows(),
       "#%02x%02x%02x".format(bg.`val`[0].roundToInt().coerceIn(0, 255), bg.`val`[1].roundToInt().coerceIn(0, 255), bg.`val`[2].roundToInt().coerceIn(0, 255)),

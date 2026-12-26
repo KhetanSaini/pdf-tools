@@ -12,6 +12,7 @@ import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -119,9 +120,15 @@ object PageDetector {
     return result
   }
 
-  // Sorts four points into top-left, top-right, bottom-right, bottom-left.
-  fun order(p: Array<Point>): Array<Point> =
-    arrayOf(p.minBy { it.x + it.y }, p.maxBy { it.x - it.y }, p.maxBy { it.x + it.y }, p.minBy { it.x - it.y })
+  // Sorts four points into top-left, top-right, bottom-right, bottom-left: around their centre, starting at the one nearest
+  // the top-left. Each point is used exactly once, even for a page lying at 45 degrees.
+  fun order(p: Array<Point>): Array<Point> {
+    val cx = p.sumOf { it.x } / p.size
+    val cy = p.sumOf { it.y } / p.size
+    val around = p.sortedBy { atan2(it.y - cy, it.x - cx) } // y points down, so this runs clockwise
+    val first = around.indices.minBy { around[it].x + around[it].y }
+    return Array(p.size) { around[(first + it) % p.size] }
+  }
 
   private fun channelEdges(img: Mat, lo: Double, hi: Double): Mat {
     val channels = ArrayList<Mat>()
